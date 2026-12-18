@@ -83,6 +83,9 @@ struct Tab {
     retries: u8,
     loading: bool,
     is_new_tab: bool,
+    /// Id of the most recent main-frame navigation. Completions of older,
+    /// superseded navigations (quick Back/Forward, redirects) are ignored.
+    nav_id: u64,
 }
 
 // ------------------------------------------------------------------------ app
@@ -356,6 +359,7 @@ impl App {
             retries: 0,
             loading: false,
             is_new_tab: false,
+            nav_id: 0,
         });
         let becomes_active = activate || self.tabs.len() == 1;
         if becomes_active {
@@ -522,7 +526,9 @@ impl App {
                     if !allowed {
                         let _ = args.SetCancel(true);
                     }
-                    with_app(move |a| a.on_nav_starting(id, uri, allowed));
+                    let mut nav = 0u64;
+                    let _ = args.NavigationId(&mut nav);
+                    with_app(move |a| a.on_nav_starting(id, uri, allowed, nav));
                 }
                 Ok(())
             }));
@@ -531,17 +537,29 @@ impl App {
 
             // -- navigation finished
             let h = NavigationCompletedEventHandler::create(Box::new(move |_s, args| {
-                let (ok, status) = match &args {
+                let done = match &args {
                     Some(a) => {
                         let mut b = BOOL(0);
                         let _ = a.IsSuccess(&mut b);
                         let mut s = COREWEBVIEW2_WEB_ERROR_STATUS(0);
                         let _ = a.WebErrorStatus(&mut s);
-                        (b.as_bool(), s.0)
+                        let mut nav = 0u64;
+                        let _ = a.NavigationId(&mut nav);
+                        // A server that answered (even 404/500) sent its own page.
+                        let mut http = 0i32;
+                        if let Ok(a2) = a.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                            let _ = a2.HttpStatusCode(&mut http);
+                        }
+                        NavDone {
+                            ok: b.as_bool(),
+                            status: s.0,
+                            nav,
+                            http,
+                        }
                     }
-                    None => (false, 0),
+                    None => NavDone::default(),
                 };
-                with_app(move |a| a.on_nav_completed(id, ok, status));
+                with_app(move |a| a.on_nav_completed(id, done));
                 Ok(())
             }));
             let mut t = 0i64;
@@ -940,11 +958,12 @@ impl App {
         self.push_state();
     }
 
-    fn on_nav_starting(&mut self, id: u64, uri: String, allowed: bool) {
+    fn on_nav_starting(&mut self, id: u64, uri: String, allowed: bool, nav: u64) {
         self.trace(&format!(
-            "tab {id} nav starting: allowed={allowed} uri={uri:?}"
+            "tab {id} nav {nav} starting: allowed={allowed} uri={uri:?}"
         ));
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.nav_id = nav;
             t.loading = true;
             if allowed && !uri.is_empty() && uri != "about:blank" {
                 t.url = uri;
@@ -984,8 +1003,28 @@ impl App {
         self.push_state();
     }
 
-    fn on_nav_completed(&mut self, id: u64, ok: bool, status: i32) {
-        self.trace(&format!("tab {id} nav completed: ok={ok} status={status}"));
+    fn on_nav_completed(&mut self, id: u64, done: NavDone) {
+        let NavDone {
+            ok,
+            status,
+            nav,
+            http,
+        } = done;
+        self.trace(&format!(
+            "tab {id} nav {nav} completed: ok={ok} status={status} http={http}"
+        ));
+        let current = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.nav_id == nav || nav == 0)
+            .unwrap_or(false);
+        if !current {
+            // A newer navigation already started in this tab. Reacting to
+            // this one's failure used to replace the newer page with an
+            // error page (NavigateToString cancels what is loading).
+            return;
+        }
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.loading = false;
         }
@@ -1001,10 +1040,10 @@ impl App {
                 self.retry_navigation(idx);
             }
         }
-        if !ok && !canceled {
+        if show_error_page(ok, status, http) {
             if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
                 let url = self.tabs[idx].url.clone();
-                if !url.is_empty() && url != "about:blank" {
+                if !url.is_empty() && url != "about:blank" && !url.starts_with("data:") {
                     let html = pages::error_html(
                         &url,
                         &format!("Network error (status {status})."),
@@ -2226,6 +2265,25 @@ fn with_app_handled<F: FnOnce(&mut App) -> bool>(f: F) -> bool {
     let mut out = false;
     with_app(|a| out = f(a));
     out
+}
+
+/// What a finished navigation reported.
+#[derive(Clone, Copy, Debug, Default)]
+struct NavDone {
+    ok: bool,
+    status: i32,
+    nav: u64,
+    http: i32,
+}
+
+/// Our "site can't be reached" page is for network failures only: not for a
+/// cancelled navigation, not when the server answered (its own 404/500 page
+/// is what the user should see), and not for an unexplained failure such as
+/// `window.stop()`.
+fn show_error_page(ok: bool, status: i32, http: i32) -> bool {
+    !ok && http == 0
+        && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED.0
+        && status != COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN.0
 }
 
 fn build_find_js(term: &str, case: bool, advance: bool) -> String {
