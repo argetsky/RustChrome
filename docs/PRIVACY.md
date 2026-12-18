@@ -55,6 +55,11 @@ test harness that measures what a page can see.
   Private Session tabs show a generic icon. A bookmark keeps its own site's
   icon (stored once, never refreshed), which reveals nothing the bookmark's
   address does not already.
+* **Tabs survive a clean exit only when asked, and only in a Standard
+  Session.** By default a clean exit erases the list of open tabs (it exists
+  only for crash recovery). "Reopen tabs at startup" keeps it in
+  `session.json`; it cannot be turned on in a Private Session, which keeps
+  nothing on disk.
 * **No certificate-validation bypass anywhere.** There is no
   `server-certificate-error-detected` handler that accepts, and no `--ignore-*`
   flag.
