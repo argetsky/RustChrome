@@ -19,9 +19,9 @@ use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, ClearBrowsingDataCompletedHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FaviconChangedEventHandler, GetFaviconCompletedHandler, HistoryChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    ContentLoadingEventHandler, DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
+    ExecuteScriptCompletedHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
     SourceChangedEventHandler, WebMessageReceivedEventHandler,
 };
@@ -91,6 +91,11 @@ struct Tab {
     /// Id of the most recent main-frame navigation. Completions of older,
     /// superseded navigations (quick Back/Forward, redirects) are ignored.
     nav_id: u64,
+    /// Navigation whose content started to show (`ContentLoading`). A failure
+    /// after that point leaves the page as the engine rendered it.
+    committed_nav: u64,
+    /// The tab shows our error page for `url`; Reload retries `url`.
+    error_shown: bool,
 }
 
 // ------------------------------------------------------------------------ app
@@ -373,6 +378,8 @@ impl App {
             is_new_tab: false,
             icon: None,
             nav_id: 0,
+            committed_nav: 0,
+            error_shown: false,
         });
         let becomes_active = activate || self.tabs.len() == 1;
         if becomes_active {
@@ -547,6 +554,24 @@ impl App {
             }));
             let mut t = 0i64;
             let _ = wv.add_NavigationStarting(&h, &mut t);
+
+            // -- content started to show: the navigation committed
+            let h = ContentLoadingEventHandler::create(Box::new(move |_s, args| {
+                let mut nav = 0u64;
+                let mut error_page = BOOL(0);
+                if let Some(args) = args {
+                    let _ = args.NavigationId(&mut nav);
+                    let _ = args.IsErrorPage(&mut error_page);
+                }
+                // A failed navigation commits the engine's (blank) error page
+                // under the same id; that is not the site's content.
+                if !error_page.as_bool() {
+                    with_app(move |a| a.on_content_loading(id, nav));
+                }
+                Ok(())
+            }));
+            let mut t = 0i64;
+            let _ = wv.add_ContentLoading(&h, &mut t);
 
             // -- navigation finished
             let h = NavigationCompletedEventHandler::create(Box::new(move |_s, args| {
@@ -729,6 +754,7 @@ impl App {
         self.tabs[idx].is_new_tab = true;
         self.tabs[idx].url.clear();
         self.tabs[idx].wants = Some(String::new());
+        self.tabs[idx].error_shown = false;
         self.tabs[idx].title = match which {
             "extensions" => "Extensions",
             _ => "Privacy",
@@ -917,6 +943,7 @@ impl App {
         self.tabs[idx].url.clear();
         self.tabs[idx].is_new_tab = true;
         self.tabs[idx].title = "New Tab".to_string();
+        self.tabs[idx].error_shown = false;
         let id = self.tabs[idx].id;
         self.set_tab_icon(id, None);
         let hr = unsafe { wv.NavigateToString(&HSTRING::from(html)) };
@@ -991,23 +1018,61 @@ impl App {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.nav_id = nav;
             t.loading = true;
-            if allowed && !uri.is_empty() && uri != "about:blank" {
+            if allowed && !is_internal_uri(&uri) {
                 t.url = uri;
                 t.is_new_tab = false;
+                t.error_shown = false;
             }
         }
         self.push_state();
     }
 
+    /// Our own pages (new tab, error, extensions, privacy) are `data:`
+    /// documents. Their address is never the tab's address: storing it made
+    /// the star bookmark a `data:` URL, the session save one, and Reload on
+    /// the error page reload the error page instead of the site.
     fn on_source(&mut self, id: u64, uri: String) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-            if uri != "about:blank" {
+            if uri == "about:blank" {
+                // The engine's initial page; nothing to record.
+            } else if is_internal_uri(&uri) {
+                if !t.error_shown {
+                    t.url.clear();
+                    t.is_new_tab = true;
+                }
+            } else {
                 t.url = uri;
                 t.is_new_tab = false;
+                t.error_shown = false;
             }
         }
         self.persist_session();
         self.push_state();
+    }
+
+    fn on_content_loading(&mut self, id: u64, nav: u64) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.committed_nav = nav;
+        }
+    }
+
+    /// Reload, except on our error page, where it retries the address that
+    /// failed.
+    fn reload_active(&mut self) {
+        let idx = self.active;
+        let Some(t) = self.tabs.get(idx) else {
+            return;
+        };
+        if t.error_shown && !t.url.is_empty() {
+            let url = t.url.clone();
+            self.tabs[idx].retries = 0;
+            self.load_in(idx, &url);
+            self.push_state();
+        } else {
+            self.with_active(|wv| unsafe {
+                let _ = wv.Reload();
+            });
+        }
     }
 
     fn on_title(&mut self, id: u64, title: String) {
@@ -1058,23 +1123,50 @@ impl App {
         // is created and we immediately load a page. That is not a failure, and
         // it must not produce an error page or fail the smoke test.
         let canceled = status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED.0;
+        // Content of this navigation is already on screen.
+        let committed = nav != 0
+            && self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.committed_nav == nav)
+                .unwrap_or(false);
+        let mut retried = false;
+        let mut error_page = false;
         if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
-            if ok {
-                self.tabs[idx].wants = None;
-                self.tabs[idx].retries = 0;
-            } else if canceled && self.tabs[idx].wants.is_some() {
-                self.retry_navigation(idx);
+            let action = after_navigation(&NavOutcome {
+                ok,
+                status,
+                http,
+                committed,
+                ours: self.tabs[idx].wants.is_some(),
+                retries: self.tabs[idx].retries,
+            });
+            match action {
+                AfterNav::Settled => {
+                    if ok {
+                        self.tabs[idx].wants = None;
+                        self.tabs[idx].retries = 0;
+                    }
+                }
+                AfterNav::Reissue => self.retry_navigation(idx),
+                AfterNav::Retry => {
+                    self.retry_navigation(idx);
+                    retried = true;
+                }
+                AfterNav::ErrorPage => error_page = true,
             }
         }
-        if show_error_page(ok, status, http) {
+        if error_page {
             if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
                 let url = self.tabs[idx].url.clone();
-                if !url.is_empty() && url != "about:blank" && !url.starts_with("data:") {
+                if !is_internal_uri(&url) {
                     let html = pages::error_html(
                         &url,
-                        &format!("Network error (status {status})."),
+                        &format!("{} (status {status}).", error_text(status)),
                         &self.prefs.palette(),
                     );
+                    self.tabs[idx].error_shown = true;
                     if let Some(wv) = self.tabs[idx].webview.clone() {
                         unsafe {
                             let _ = wv.NavigateToString(&HSTRING::from(html));
@@ -1097,7 +1189,11 @@ impl App {
                 }
             }
         }
-        if self.smoke && id == self.tabs.first().map(|t| t.id).unwrap_or(0) && (ok || !canceled) {
+        if self.smoke
+            && !retried
+            && id == self.tabs.first().map(|t| t.id).unwrap_or(0)
+            && (ok || !canceled)
+        {
             // Report whether the HTML chrome ever talked to us: if it did not,
             // the window has no controls even though every WebView2 call
             // succeeded. Gated behind an env var until the UI is confirmed to
@@ -1111,7 +1207,10 @@ impl App {
             let strict_ui = std::env::var("RUSTCHROME_STRICT_UI").is_ok();
             self.finish_smoke(ok && (!strict_ui || self.ui_msgs > 0), status);
         }
-        if self.compat.is_some() && !canceled && id == self.tabs.first().map(|t| t.id).unwrap_or(0)
+        if self.compat.is_some()
+            && !canceled
+            && !retried
+            && id == self.tabs.first().map(|t| t.id).unwrap_or(0)
         {
             let url = self.tabs.first().map(|t| t.url.clone()).unwrap_or_default();
             let title = self
@@ -2036,9 +2135,7 @@ impl App {
             "forward" => self.with_active(|wv| unsafe {
                 let _ = wv.GoForward();
             }),
-            "reload" => self.with_active(|wv| unsafe {
-                let _ = wv.Reload();
-            }),
+            "reload" => self.reload_active(),
             "stop" => self.with_active(|wv| unsafe {
                 let _ = wv.Stop();
             }),
@@ -2238,9 +2335,7 @@ impl App {
                     return true;
                 }
                 0x52 => {
-                    self.with_active(|wv| unsafe {
-                        let _ = wv.Reload();
-                    });
+                    self.reload_active();
                     return true;
                 }
                 0x46 => {
@@ -2277,9 +2372,7 @@ impl App {
         if !ctrl && !alt {
             match vk {
                 F5 => {
-                    self.with_active(|wv| unsafe {
-                        let _ = wv.Reload();
-                    });
+                    self.reload_active();
                     return true;
                 }
                 ESC => {
@@ -2485,14 +2578,93 @@ struct NavDone {
     http: i32,
 }
 
-/// Our "site can't be reached" page is for network failures only: not for a
-/// cancelled navigation, not when the server answered (its own 404/500 page
-/// is what the user should see), and not for an unexplained failure such as
-/// `window.stop()`.
-fn show_error_page(ok: bool, status: i32, http: i32) -> bool {
-    !ok && http == 0
-        && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED.0
-        && status != COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN.0
+/// The facts `after_navigation` decides on.
+#[derive(Clone, Copy, Debug)]
+struct NavOutcome {
+    ok: bool,
+    status: i32,
+    /// HTTP status of the response; 0 when no server answered.
+    http: i32,
+    /// Its content already reached the screen (`ContentLoading` fired).
+    committed: bool,
+    /// The browser started it (typed address, bookmark, reload): a plain GET.
+    ours: bool,
+    retries: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterNav {
+    /// Leave the page as it is.
+    Settled,
+    /// Our own navigation was cancelled under us (WebView2 does this to the
+    /// first load of a new controller); issue it again.
+    Reissue,
+    /// A dropped connection on a navigation we started: try once more.
+    Retry,
+    /// Replace the blank result with our "can't be reached" page.
+    ErrorPage,
+}
+
+/// What to do once the tab's current navigation has finished.
+///
+/// The error page is for network failures that left nothing on screen: never
+/// when the server answered (its own 404/500 page is what to see), never once
+/// content was showing (the engine keeps what it rendered; replacing it was
+/// the "can't be reached" over a working page), never for a cancelled or an
+/// unexplained failure such as `window.stop()`.
+fn after_navigation(n: &NavOutcome) -> AfterNav {
+    let canceled = n.status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED.0;
+    if n.ok {
+        return AfterNav::Settled;
+    }
+    if canceled {
+        return if n.ours {
+            AfterNav::Reissue
+        } else {
+            AfterNav::Settled
+        };
+    }
+    if n.committed || n.http != 0 {
+        return AfterNav::Settled;
+    }
+    if is_transient(n.status) && n.ours && n.retries == 0 {
+        return AfterNav::Retry;
+    }
+    if n.status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN.0 {
+        return AfterNav::Settled;
+    }
+    AfterNav::ErrorPage
+}
+
+/// Statuses worth one automatic retry: the connection dropped, nothing says
+/// the site is wrong.
+fn is_transient(status: i32) -> bool {
+    status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED.0
+        || status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET.0
+        || status == COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED.0
+}
+
+/// Addresses of our own pages and of the engine's blank page.
+fn is_internal_uri(uri: &str) -> bool {
+    uri.is_empty() || uri == "about:blank" || uri.starts_with("data:")
+}
+
+fn error_text(status: i32) -> &'static str {
+    match status {
+        1..=5 => "The site's security certificate is not valid",
+        6 => "The server is unreachable",
+        7 => "The connection timed out",
+        8 => "The server sent an invalid response",
+        9 => "The connection was interrupted",
+        10 => "The connection was reset",
+        11 => "The network connection was lost",
+        12 => "Could not connect to the server",
+        13 => "The server's address could not be found",
+        15 => "The site redirected too many times or to an invalid address",
+        17 => "The site asks for credentials",
+        18 => "The proxy asks for credentials",
+        _ => "Network error",
+    }
 }
 
 /// Rows in the omnibox drop-down.
@@ -2712,5 +2884,107 @@ fn run_shutdown(hwnd: HWND) {
     }
     unsafe {
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ABORTED: i32 = COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED.0;
+    const CANCELED: i32 = COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED.0;
+    const NO_DNS: i32 = COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED.0;
+    const UNKNOWN: i32 = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN.0;
+
+    fn failed(status: i32) -> NavOutcome {
+        NavOutcome {
+            ok: false,
+            status,
+            http: 0,
+            committed: false,
+            ours: false,
+            retries: 0,
+        }
+    }
+
+    #[test]
+    fn success_settles() {
+        let n = NavOutcome {
+            ok: true,
+            ..failed(UNKNOWN)
+        };
+        assert_eq!(after_navigation(&n), AfterNav::Settled);
+    }
+
+    #[test]
+    fn a_page_already_on_screen_is_never_replaced() {
+        // The reported case: status 9 on a GitHub page that had rendered.
+        let n = NavOutcome {
+            committed: true,
+            ..failed(ABORTED)
+        };
+        assert_eq!(after_navigation(&n), AfterNav::Settled);
+        let n = NavOutcome {
+            committed: true,
+            ours: true,
+            ..failed(NO_DNS)
+        };
+        assert_eq!(after_navigation(&n), AfterNav::Settled);
+    }
+
+    #[test]
+    fn a_server_answer_is_shown_as_is() {
+        let n = NavOutcome {
+            http: 404,
+            ..failed(UNKNOWN)
+        };
+        assert_eq!(after_navigation(&n), AfterNav::Settled);
+        let n = NavOutcome {
+            http: 503,
+            ..failed(ABORTED)
+        };
+        assert_eq!(after_navigation(&n), AfterNav::Settled);
+    }
+
+    #[test]
+    fn a_dropped_connection_is_retried_once_for_our_own_loads() {
+        let ours = NavOutcome {
+            ours: true,
+            ..failed(ABORTED)
+        };
+        assert_eq!(after_navigation(&ours), AfterNav::Retry);
+        let again = NavOutcome { retries: 1, ..ours };
+        assert_eq!(after_navigation(&again), AfterNav::ErrorPage);
+        // A link or form the page started may be a POST: never replayed.
+        assert_eq!(after_navigation(&failed(ABORTED)), AfterNav::ErrorPage);
+    }
+
+    #[test]
+    fn real_network_failures_show_the_error_page() {
+        assert_eq!(after_navigation(&failed(NO_DNS)), AfterNav::ErrorPage);
+        let n = NavOutcome {
+            ours: true,
+            ..failed(NO_DNS)
+        };
+        assert_eq!(after_navigation(&n), AfterNav::ErrorPage, "not transient");
+    }
+
+    #[test]
+    fn cancelled_and_unexplained_failures_show_nothing() {
+        assert_eq!(after_navigation(&failed(CANCELED)), AfterNav::Settled);
+        assert_eq!(after_navigation(&failed(UNKNOWN)), AfterNav::Settled);
+        let ours = NavOutcome {
+            ours: true,
+            ..failed(CANCELED)
+        };
+        assert_eq!(after_navigation(&ours), AfterNav::Reissue);
+    }
+
+    #[test]
+    fn internal_pages_are_never_a_tab_address() {
+        assert!(is_internal_uri(""));
+        assert!(is_internal_uri("about:blank"));
+        assert!(is_internal_uri("data:text/html;charset=utf-8;base64,AAAA"));
+        assert!(!is_internal_uri("https://github.com/notifications"));
     }
 }

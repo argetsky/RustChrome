@@ -113,6 +113,7 @@ body{{margin:0;height:100vh;display:flex;align-items:center;justify-content:cent
 background:{bg};color:{fg};font-family:arial,sans-serif}}
 div{{max-width:560px;padding:0 24px}}h2{{font-weight:400;margin:0 0 16px;font-size:22px}}
 p{{color:{sub};line-height:1.6;font-size:14px}}
+a{{color:#1a73e8}}
 code{{background:{code_bg};padding:3px 6px;border-radius:4px;font-size:13px;word-break:break-all}}
 </style></head><body><div>
 <h2>This site can&rsquo;t be reached</h2>
@@ -120,6 +121,7 @@ code{{background:{code_bg};padding:3px 6px;border-radius:4px;font-size:13px;word
 <p><code>{url}</code></p>
 <p>{message}</p>
 <p>Check the address, or your network connection, then try again.</p>
+<p><a href="{url}">Try again</a></p>
 </div></body></html>"#,
         url = esc(url),
         message = esc(message),
