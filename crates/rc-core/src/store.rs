@@ -36,6 +36,10 @@ pub struct Prefs {
     pub keep_session: bool,
     /// Reopen the tabs from the previous run when it ended in a crash.
     pub restore_session: bool,
+    /// Reopen the tabs from the previous run after a clean exit too. Off by
+    /// default: it keeps the open addresses on disk between launches. Only
+    /// honoured in a Standard Session (see [`Prefs::reopens_tabs`]).
+    pub reopen_tabs: bool,
     /// User-defined search engines, in addition to the built-in list.
     pub engines: Vec<crate::features::CustomEngine>,
     pub show_bookmarks: bool,
@@ -56,6 +60,7 @@ impl Default for Prefs {
             strict: false,
             keep_session: false,
             restore_session: true,
+            reopen_tabs: false,
             engines: Vec::new(),
             show_bookmarks: true,
             // Same default as the GTK build (HOME + search are Google).
@@ -92,6 +97,12 @@ impl Prefs {
         write_atomic(&Self::path(), s.as_bytes())
     }
 
+    /// Whether tabs are kept across a clean exit. A Private Session keeps
+    /// nothing on disk, so there the setting has no effect whatever its value.
+    pub fn reopens_tabs(&self) -> bool {
+        self.reopen_tabs && self.keep_session
+    }
+
     /// Resolve a search template, honouring custom engines.
     pub fn template_for(&self, id: &str) -> String {
         crate::features::resolve_template(id, &self.engines)
@@ -118,6 +129,7 @@ impl Prefs {
             "strict" => self.strict,
             "keep_session" => self.keep_session,
             "restore_session" => self.restore_session,
+            "reopen_tabs" => self.reopen_tabs,
             "show_bookmarks" => self.show_bookmarks,
             "find_case" => self.find_case,
             "autoclear" => self.autoclear,
@@ -151,6 +163,7 @@ impl Prefs {
             "restore_session" => {
                 self.restore_session = value.as_bool().unwrap_or(self.restore_session)
             }
+            "reopen_tabs" => self.reopen_tabs = value.as_bool().unwrap_or(self.reopen_tabs),
             "show_bookmarks" => {
                 self.show_bookmarks = value.as_bool().unwrap_or(self.show_bookmarks)
             }
@@ -321,6 +334,30 @@ mod tests {
 
         assert_eq!(p.get_f64("zoom"), Some(1.0));
         assert_eq!(p.get_f64("nonsense"), None);
+    }
+
+    #[test]
+    fn reopen_tabs_is_off_by_default_and_settable() {
+        let mut p = Prefs::default();
+        assert_eq!(p.get_bool("reopen_tabs"), Some(false));
+        assert!(p.set_json("reopen_tabs", &serde_json::json!(true)));
+        let back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(back.reopen_tabs);
+        // A prefs.json from before the setting existed loads it as off.
+        let old: Prefs = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(!old.reopen_tabs);
+    }
+
+    #[test]
+    fn reopening_tabs_needs_a_standard_session() {
+        let mut p = Prefs {
+            reopen_tabs: true,
+            ..Default::default()
+        };
+        assert!(!p.keep_session, "Private Session is the default");
+        assert!(!p.reopens_tabs());
+        p.keep_session = true;
+        assert!(p.reopens_tabs());
     }
 
     #[test]

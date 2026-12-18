@@ -148,11 +148,43 @@ impl SessionState {
     pub fn take_closed(&mut self) -> Option<String> {
         self.closed.pop()
     }
+
+    /// Record a clean exit. The open tabs are kept only when they are to be
+    /// reopened next time; otherwise nothing of them stays on disk.
+    pub fn finish_clean(&mut self, keep_tabs: bool) {
+        self.dirty = false;
+        if !keep_tabs {
+            self.tabs.clear();
+            self.active = 0;
+        }
+    }
 }
 
 /// True when the previous run ended badly and there is something to restore.
 pub fn crashed(prev: &SessionState) -> bool {
     prev.dirty && !prev.tabs.is_empty()
+}
+
+/// Most tabs a start reopens; a runaway session must not open hundreds.
+pub const MAX_REOPENED: usize = 20;
+
+/// The tabs a new start opens, and which of them is active: every tab of the
+/// last run when "Reopen tabs at startup" is on in a Standard Session, or
+/// after a crash when "Restore tabs after a crash" is on; none otherwise.
+pub fn tabs_to_reopen(prev: &SessionState, prefs: &crate::store::Prefs) -> (Vec<String>, usize) {
+    let wanted = prefs.reopens_tabs() || (prefs.restore_session && crashed(prev));
+    if !wanted {
+        return (Vec::new(), 0);
+    }
+    let tabs: Vec<String> = prev
+        .tabs
+        .iter()
+        .filter(|u| !u.trim().is_empty())
+        .take(MAX_REOPENED)
+        .cloned()
+        .collect();
+    let active = prev.active.min(tabs.len().saturating_sub(1));
+    (tabs, active)
 }
 
 // --------------------------------------------------------------- tab search
@@ -330,6 +362,76 @@ mod tests {
         assert!(crashed(&s));
         s.dirty = false;
         assert!(!crashed(&s));
+    }
+
+    fn prefs(reopen: bool, restore: bool) -> crate::store::Prefs {
+        crate::store::Prefs {
+            reopen_tabs: reopen,
+            keep_session: true,
+            restore_session: restore,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clean_exit_keeps_tabs_only_when_they_will_reopen() {
+        let mut s = SessionState {
+            dirty: true,
+            tabs: vec!["https://a/".into(), "https://b/".into()],
+            active: 1,
+            ..Default::default()
+        };
+        let mut kept = s.clone();
+        kept.finish_clean(true);
+        assert!(!kept.dirty);
+        assert_eq!(kept.tabs.len(), 2);
+        assert_eq!(kept.active, 1);
+        s.finish_clean(false);
+        assert!(!s.dirty);
+        assert!(s.tabs.is_empty(), "nothing stays on disk by default");
+    }
+
+    #[test]
+    fn which_tabs_reopen() {
+        let clean = SessionState {
+            dirty: false,
+            tabs: vec!["https://a/".into(), "https://b/".into()],
+            active: 1,
+            ..Default::default()
+        };
+        let crash = SessionState {
+            dirty: true,
+            ..clean.clone()
+        };
+        // Default prefs: only a crash brings tabs back.
+        assert!(tabs_to_reopen(&clean, &prefs(false, true)).0.is_empty());
+        assert_eq!(tabs_to_reopen(&crash, &prefs(false, true)).0.len(), 2);
+        assert!(tabs_to_reopen(&crash, &prefs(false, false)).0.is_empty());
+        // Reopen at startup: after a clean exit too, active tab preserved.
+        assert_eq!(
+            tabs_to_reopen(&clean, &prefs(true, false)),
+            (vec!["https://a/".to_string(), "https://b/".to_string()], 1)
+        );
+        // ...but never in a Private Session.
+        let private = crate::store::Prefs {
+            keep_session: false,
+            ..prefs(true, false)
+        };
+        assert!(tabs_to_reopen(&clean, &private).0.is_empty());
+    }
+
+    #[test]
+    fn reopen_is_capped_and_survives_a_bad_active_index() {
+        let many = SessionState {
+            tabs: (0..50).map(|i| format!("https://t/{i}")).collect(),
+            active: 999,
+            ..Default::default()
+        };
+        let (tabs, active) = tabs_to_reopen(&many, &prefs(true, false));
+        assert_eq!(tabs.len(), MAX_REOPENED);
+        assert_eq!(active, MAX_REOPENED - 1);
+        let empty = SessionState::default();
+        assert_eq!(tabs_to_reopen(&empty, &prefs(true, true)), (vec![], 0));
     }
 
     #[test]

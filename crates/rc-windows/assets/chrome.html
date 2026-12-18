@@ -395,6 +395,11 @@
   </div>
 
   <div class="row">
+    <div><div class="label">Reopen tabs at startup</div><div class="hint" id="reopen-hint">Keep the open tabs when you quit and bring them back next time. Their addresses stay on disk</div></div>
+    <button class="toggle" data-pref="reopen_tabs" aria-label="Reopen tabs at startup"></button>
+  </div>
+
+  <div class="row">
     <div><div class="label">Restore tabs after a crash</div><div class="hint">A clean exit closes them; only a crash brings them back</div></div>
     <button class="toggle" data-pref="restore_session"></button>
   </div>
@@ -631,6 +636,21 @@
     $("us-dir").textContent = s.userscripts_dir;
     $("dl-dir").textContent = s.downloads_dir;
     $("about").textContent = "v" + s.version + " · WebView2 " + s.runtime;
+
+    // on/off settings
+    for (const t of document.querySelectorAll(".toggle[data-pref]")) {
+      const on = !!s.prefs[t.dataset.pref];
+      t.classList.toggle("on", on);
+      t.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    // A Private Session keeps nothing on disk: reopening tabs needs Standard.
+    const reopen = document.querySelector('.toggle[data-pref="reopen_tabs"]');
+    const standard = !!s.prefs.keep_session;
+    reopen.disabled = !standard;
+    reopen.classList.toggle("on", standard && !!s.prefs.reopen_tabs);
+    $("reopen-hint").textContent = standard
+      ? "Keep the open tabs when you quit and bring them back next time. Their addresses stay on disk"
+      : "Available in a Standard session only: a Private session keeps nothing on disk";
 
     // session mode
     const sm = $("session-mode");
@@ -1599,6 +1619,15 @@
   for (const b of document.querySelectorAll("[data-act]")) {
     if (b.closest("#menu")) continue;
     b.addEventListener("click", () => post({ cmd: b.dataset.act }));
+  }
+
+  // Settings toggles were drawn but never wired; each flips its own pref.
+  for (const t of document.querySelectorAll(".toggle[data-pref]")) {
+    t.addEventListener("click", () => {
+      if (!state || t.disabled) return;
+      const key = t.dataset.pref;
+      post({ cmd: "setpref", key, value: !state.prefs[key] });
+    });
   }
 
   $("engine").addEventListener("change", (e) => post({ cmd: "setpref", key: "engine", value: e.target.value }));

@@ -503,10 +503,11 @@ fn load_antifp() -> bool {
 
 /// Strict mode denies WebGL and removes WebRTC instead of coercing them.
 /// A clean exit must not look like a crash to the next run.
+/// Record a clean exit: the next start is not a crash recovery, and the open
+/// tabs survive only if "Reopen tabs at startup" is on in a Standard Session.
 fn mark_session_clean() {
     let mut s = rc_core::features::SessionState::load();
-    s.dirty = false;
-    s.tabs.clear();
+    s.finish_clean(rc_core::store::Prefs::load().reopens_tabs());
     let _ = s.save();
 }
 
@@ -1060,6 +1061,7 @@ impl App {
                     });
                     return gtk::glib::Propagation::Stop;
                 }
+                mark_session_clean();
                 gtk::glib::Propagation::Proceed
             });
         }
@@ -1137,9 +1139,14 @@ impl App {
         }
         let prefs = rc_core::store::Prefs::load();
         let prev = rc_core::features::SessionState::load();
-        if prefs.restore_session && rc_core::features::crashed(&prev) {
-            for u in prev.tabs.iter().take(20) {
+        let (reopen, active) = rc_core::features::tabs_to_reopen(&prev, &prefs);
+        if !reopen.is_empty() {
+            for u in &reopen {
                 self.new_tab(u);
+            }
+            let t = self.tabs.borrow().get(active).cloned();
+            if let Some(t) = t {
+                self.activate(&t);
             }
         } else {
             let start = std::env::var("RUSTCHROME_START_URL").unwrap_or_else(|_| HOME.to_string());
@@ -1327,6 +1334,7 @@ impl App {
                     raw
                 };
                 *t.uri.borrow_mut() = shown;
+                a.persist_session();
                 if a.index_of(&t) == a.active.get() {
                     if !a.entry.has_focus() && a.entry.text() != t.uri.borrow().as_str() {
                         a.entry.set_text(&t.uri.borrow());
@@ -1778,12 +1786,19 @@ impl App {
             .map(|t| t.uri.borrow().clone())
             .filter(|u| !u.is_empty())
             .collect();
-        if urls.is_empty() {
-            return;
-        }
+        // The active tab's position among the saved ones. An empty list is
+        // saved too, so closed pages never come back at the next start.
+        let active = self
+            .tabs
+            .borrow()
+            .iter()
+            .take(self.active.get())
+            .filter(|t| !t.uri.borrow().is_empty())
+            .count()
+            .min(urls.len().saturating_sub(1));
         let mut s = rc_core::features::SessionState::load();
         s.tabs = urls;
-        s.active = self.active.get();
+        s.active = active;
         s.dirty = true;
         let _ = s.save();
     }
@@ -2595,6 +2610,7 @@ impl App {
         let next = idx.min(self.tabs.borrow().len() - 1);
         let t = self.tabs.borrow()[next].clone();
         self.activate(&t);
+        self.persist_session();
     }
 
     fn close_active_tab(&self) {
@@ -2963,8 +2979,29 @@ impl App {
             sub.show_all();
             mi_theme.set_submenu(Some(&sub));
         }
+        let prefs_now = rc_core::store::Prefs::load();
+        let mi_reopen_tabs = add(if prefs_now.reopens_tabs() {
+            "Reopen tabs at startup: on"
+        } else {
+            "Reopen tabs at startup: off"
+        });
+        // A Private Session keeps nothing on disk: Standard Session only.
+        mi_reopen_tabs.set_sensitive(prefs_now.keep_session);
+        mi_reopen_tabs.set_tooltip_text(Some(if prefs_now.keep_session {
+            "Keep the open tabs when you quit and bring them back next time. \
+             Their addresses stay on disk."
+        } else {
+            "Available in a Standard Session only: a Private Session keeps nothing on disk."
+        }));
+        mi_reopen_tabs.connect_activate(|_| {
+            let now = !get_pref("reopen_tabs").unwrap_or(false);
+            set_pref("reopen_tabs", now);
+        });
         let mi_quit = add("Quit");
-        mi_quit.connect_activate(move |_| std::process::exit(0));
+        mi_quit.connect_activate(move |_| {
+            mark_session_clean();
+            std::process::exit(0);
+        });
 
         menu.append(&mi_new);
         menu.append(&mi_reopen);
@@ -2988,6 +3025,7 @@ impl App {
         menu.append(&gtk::SeparatorMenuItem::new());
         menu.append(&mi_newid);
         menu.append(&mi_autoclear);
+        menu.append(&mi_reopen_tabs);
         menu.append(&gtk::SeparatorMenuItem::new());
         menu.append(&mi_fp);
         menu.append(&mi_strict);

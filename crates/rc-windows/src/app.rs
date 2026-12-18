@@ -204,14 +204,16 @@ impl App {
     /// badly, the tabs it had are restored first.
     pub fn boot(&mut self) {
         let prev = self.session.clone();
-        if self.compat.is_none() && self.prefs.restore_session && features::crashed(&prev) {
-            self.trace(&format!(
-                "restoring {} tab(s) after a crash",
-                prev.tabs.len()
-            ));
-            for url in prev.tabs.iter().take(20) {
-                self.new_tab(Some(url.clone()), true);
-            }
+        let (reopen, active) = if self.compat.is_none() && self.probe.is_none() && !self.smoke {
+            features::tabs_to_reopen(&prev, &self.prefs)
+        } else {
+            (Vec::new(), 0)
+        };
+        if !reopen.is_empty() {
+            self.trace(&format!("reopening {} tab(s)", reopen.len()));
+        }
+        for (i, url) in reopen.iter().enumerate() {
+            self.new_tab(Some(url.clone()), i == active);
         }
         self.trace(&format!(
             "boot: hwnd={:?} runtime={}",
@@ -228,7 +230,10 @@ impl App {
             self.fatal(&e);
             return;
         }
-        self.new_tab(None, true);
+        // Reopened tabs replace the new-tab page, as in Chrome.
+        if reopen.is_empty() {
+            self.new_tab(None, true);
+        }
     }
 
     /// In `--smoke-test` mode write progress to a log next to the result file
@@ -1627,7 +1632,7 @@ impl App {
 
     fn apply_pref_side_effects(&mut self, key: &str) {
         match key {
-            "theme" | "force_dark" | "antifp" => {
+            "theme" | "force_dark" | "antifp" | "strict" => {
                 if key == "theme" {
                     window::apply_frame_theme(self.hwnd, self.prefs.is_dark());
                 }
@@ -1814,11 +1819,18 @@ impl App {
             .map(|t| t.url.clone())
             .filter(|u| !u.is_empty())
             .collect();
-        if urls.is_empty() {
-            return;
-        }
+        // The active tab's position among the tabs that are saved. An empty
+        // list is saved too: closing every page must not leave old ones to
+        // come back at the next start.
+        let active = self
+            .tabs
+            .iter()
+            .take(self.active)
+            .filter(|t| !t.url.is_empty())
+            .count()
+            .min(urls.len().saturating_sub(1));
         self.session.tabs = urls;
-        self.session.active = self.active;
+        self.session.active = active;
         self.session.dirty = true;
         let _ = self.session.save();
     }
@@ -1956,6 +1968,8 @@ impl App {
                 "antifp": self.prefs.antifp,
                 "strict": self.prefs.strict,
                 "keep_session": self.prefs.keep_session,
+                "restore_session": self.prefs.restore_session,
+                "reopen_tabs": self.prefs.reopen_tabs,
                 "show_bookmarks": self.prefs.show_bookmarks,
                 "engine": self.prefs.engine,
                 "zoom": self.prefs.zoom,
@@ -2872,8 +2886,8 @@ fn run_shutdown(hwnd: HWND) {
     // A clean exit: the session is no longer "dirty", so the next start does
     // not treat this as a crash.
     with_app(|a| {
-        a.session.dirty = false;
-        a.session.tabs.clear();
+        let keep = a.prefs.reopens_tabs();
+        a.session.finish_clean(keep);
         let _ = a.session.save();
     });
 
