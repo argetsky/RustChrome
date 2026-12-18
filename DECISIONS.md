@@ -82,3 +82,17 @@ Six themes: two defaults plus four tasteful accents (Graphite, Sepia, Midnight,
 Nord; two of them light). Fifty skins would be noise, not value. Adding a theme
 is a one-block change in `themes.rs` plus a test — the point is that the *data*
 is cheap to extend even though the shipped set is small.
+## D12. Bookmarks are a tree in a new file; the flat file is read-only legacy
+
+Folders need a tree, and the tree needs a home a pre-0.2.5 build cannot damage.
+An old build parses `bookmarks.json` as a flat list: given a tree it would fail
+to parse, fall back to an empty list and overwrite everything on the next star
+click. So the tree lives in `bookmarks-tree.json` (versioned, atomic writes)
+and `bookmarks.json` is only read once to migrate. Downgrading shows the old
+flat list; upgrading again finds the tree untouched.
+
+Node ids are runtime-only (never persisted): the shells address nodes by id
+between renders, and nothing on disk can go stale.
+
+The Windows bookmark manager lives in the trusted UI webview, not in an
+internal content page, so no page script can post bookmark edits (D4).

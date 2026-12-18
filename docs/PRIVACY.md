@@ -48,6 +48,13 @@ test harness that measures what a page can see.
 * **WebGL and WebRTC are coerced, not removed, in standard mode.** Removing them
   breaks maps, video calls and games for no gain in most cases. Strict mode is
   the switch that takes them away, and the dashboard says which mode is active.
+* **Favicons cost no request and leave no trace in a Private Session.** Windows
+  takes the icon the page already downloaded (`GetFavicon`) and keeps it in
+  memory for the session; New identity forgets it. WebKitGTK only offers an
+  on-disk favicon database, so Linux enables it in the Standard Session alone;
+  Private Session tabs show a generic icon. A bookmark keeps its own site's
+  icon (stored once, never refreshed), which reveals nothing the bookmark's
+  address does not already.
 * **No certificate-validation bypass anywhere.** There is no
   `server-certificate-error-detected` handler that accepts, and no `--ignore-*`
   flag.
