@@ -23,6 +23,13 @@ None currently tracked.
 
 ## Medium
 
+- **Linux bookmark manager and tab favicons are unrun.** The 0.2.5 GTK code is
+  type-checked and clippy-clean against the Linux target but has not been run:
+  drag-and-drop in the `GtkTreeStore`, in-place editing and favicon display
+  need a manual pass on Linux, and the interactive harness should click the
+  bar folders. Private Session tabs have no favicon (WebKitGTK's favicon
+  database is on disk only).
+
 4. **Linux download manager.** Downloads auto-save with collision renaming but
    cannot be viewed, cancelled, or re-opened from the UI (Windows has a
    downloads panel). Parity gap.

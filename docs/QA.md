@@ -104,8 +104,9 @@ Reported honestly. Nothing here is a roadmap promise.
 7. **Private Session on Windows is InPrivate tabs, not an ephemeral profile.**
    Page data is not persisted, but the user-data folder still exists on disk
    with its cache and GPU caches.
-8. **Bookmarks are flat.** No folders in the UI, no drag and drop, no "save as"
-   for export.
+8. **Bookmark export has no "save as".** It always writes
+   `rustchrome-bookmarks.html` to the Downloads folder. (Folders and drag and
+   drop arrived in 0.2.5.)
 
 ### Fixes prepared for 0.2.4 (local, not published)
 

@@ -1,4 +1,4 @@
-//! On-disk stores: preferences, bookmarks and userscripts.
+//! On-disk stores: preferences and userscripts (bookmarks: [`crate::bookmarks`]).
 //!
 //! Every write is atomic (temp file + rename) and every load falls back to
 //! defaults instead of failing, so a corrupt JSON file can never stop the
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use crate::{data_dir, SEARCH_ENGINES};
 
-fn write_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
@@ -172,26 +172,13 @@ impl Prefs {
 
 // ------------------------------------------------------------------ bookmarks
 
+/// One link, as the pre-0.2.5 flat `bookmarks.json` stored it. The live
+/// store is the tree in [`crate::bookmarks`]; this shape survives for the
+/// migration and as the flat view of that tree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Bookmark {
     pub title: String,
     pub url: String,
-}
-
-pub fn bookmarks_path() -> PathBuf {
-    data_dir().join("bookmarks.json")
-}
-
-pub fn load_bookmarks() -> Vec<Bookmark> {
-    std::fs::read_to_string(bookmarks_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<Bookmark>>(&s).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_bookmarks(items: &[Bookmark]) -> std::io::Result<()> {
-    let s = serde_json::to_string_pretty(items)?;
-    write_atomic(&bookmarks_path(), s.as_bytes())
 }
 
 // ---------------------------------------------------------------- userscripts

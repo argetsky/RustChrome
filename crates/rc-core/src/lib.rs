@@ -4,6 +4,7 @@
 //! the Win32/WebView2 shell can share the same behaviour: omnibox rules, the
 //! on-disk stores, the data directory policy and the privacy payloads.
 
+pub mod bookmarks;
 pub mod dashboard;
 pub mod features;
 pub mod privacy;
@@ -127,6 +128,79 @@ pub fn is_allowed_navigation(url: &str) -> bool {
         || l.starts_with("blob:")
 }
 
+/// Encode bytes as a `data:` URL. Used for favicons, which the engine hands
+/// over as PNG bytes and the UI shows without any new network request.
+pub fn data_url(mime: &str, bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(13 + mime.len() + bytes.len().div_ceil(3) * 4);
+    out.push_str("data:");
+    out.push_str(mime);
+    out.push_str(";base64,");
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Decode the payload of a base64 `data:` URL; `None` for anything else.
+pub fn data_url_bytes(url: &str) -> Option<Vec<u8>> {
+    let (_, payload) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let mut out = Vec::with_capacity(payload.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for b in payload.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Host part of an http(s) URL, lowercased, without port or credentials.
+/// Favicons are remembered per host so the bookmarks bar can reuse the icon
+/// of a page that was open in this session.
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next()?,
+        None => host.split(':').next()?,
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 /// Directory for RustChrome's own files (prefs, bookmarks, userscripts).
 ///
 /// Windows: `%LOCALAPPDATA%\RustChrome`
@@ -244,6 +318,53 @@ mod tests {
         assert!(!is_allowed_navigation("ms-settings:privacy"));
         assert!(!is_allowed_navigation("javascript:alert(1)"));
         assert!(!is_allowed_navigation("data:text/plain,hello"));
+    }
+
+    #[test]
+    fn data_url_is_standard_base64() {
+        assert_eq!(data_url("image/png", b""), "data:image/png;base64,");
+        assert_eq!(data_url("text/plain", b"f"), "data:text/plain;base64,Zg==");
+        assert_eq!(data_url("text/plain", b"fo"), "data:text/plain;base64,Zm8=");
+        assert_eq!(
+            data_url("text/plain", b"foo"),
+            "data:text/plain;base64,Zm9v"
+        );
+        assert_eq!(data_url("x/y", &[0xfb, 0xff, 0xbf]), "data:x/y;base64,+/+/");
+    }
+
+    #[test]
+    fn data_url_bytes_inverts_data_url() {
+        for raw in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            &[0xfb, 0xff, 0xbf, 0, 1],
+        ] {
+            assert_eq!(
+                data_url_bytes(&data_url("image/png", raw)).as_deref(),
+                Some(raw)
+            );
+        }
+        assert_eq!(data_url_bytes("https://x"), None);
+        assert_eq!(data_url_bytes("data:image/png;base64,a\"b"), None);
+    }
+
+    #[test]
+    fn url_host_extracts_only_the_host() {
+        assert_eq!(
+            url_host("https://Example.com/a?b").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            url_host("http://u:p@h.test:8080/").as_deref(),
+            Some("h.test")
+        );
+        assert_eq!(url_host("https://[::1]:8443/").as_deref(), Some("::1"));
+        assert_eq!(url_host("https://a.test#x").as_deref(), Some("a.test"));
+        assert_eq!(url_host("file:///tmp/x"), None);
+        assert_eq!(url_host("https:///x"), None);
     }
 
     #[test]

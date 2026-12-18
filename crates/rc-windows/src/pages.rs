@@ -1,10 +1,9 @@
-//! Generated content pages: new tab, error, bookmarks and extensions.
+//! Generated content pages: new tab, error and extensions.
 //!
 //! The new-tab page is a direct port of the GTK shell's `NEW_TAB_HTML`
 //! (src/main.rs) including its dark-mode colour substitutions, so the two
 //! builds open on the same page.
 
-use rc_core::store::Bookmark;
 use rc_core::{search_template, SEARCH_ENGINES};
 use std::path::PathBuf;
 
@@ -124,33 +123,6 @@ code{{background:{code_bg};padding:3px 6px;border-radius:4px;font-size:13px;word
 </div></body></html>"#,
         url = esc(url),
         message = esc(message),
-    )
-}
-
-/// Mirrors the GTK shell's `bookmarks_html` page.
-pub fn bookmarks_html(items: &[Bookmark]) -> String {
-    let mut rows = String::new();
-    for b in items {
-        rows.push_str(&format!(
-            "<tr><td><a href=\"{url}\">{title}</a></td><td class=u>{url}</td></tr>",
-            url = esc(&b.url),
-            title = esc(&b.title),
-        ));
-    }
-    if items.is_empty() {
-        rows.push_str(
-            "<tr><td colspan=2 class=empty>No bookmarks yet &mdash; hit the star in the toolbar.</td></tr>",
-        );
-    }
-    format!(
-        r#"<!doctype html><html><head><meta charset='utf-8'><title>Bookmarks</title><style>
-body{{font-family:system-ui,sans-serif;margin:40px;max-width:880px;background:#fff;color:#202124}}
-h1{{font-weight:400;font-size:24px;margin:0 0 20px}}table{{border-collapse:collapse;width:100%;font-size:14px}}
-td,th{{text-align:left;padding:10px 8px;border-bottom:1px solid #e8eaed}}
-a{{color:#1a73e8;text-decoration:none}}a:hover{{text-decoration:underline}}
-.u{{color:#5f6368;font-size:12px;font-family:monospace}}.empty{{color:#80868b}}
-</style></head><body><h1>Bookmarks</h1>
-<table><tr><th>Name</th><th>URL</th></tr>{rows}</table></body></html>"#
     )
 }
 

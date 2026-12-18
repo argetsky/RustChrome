@@ -42,6 +42,9 @@ pub struct Msg {
     pub allow: Option<bool>,
     #[serde(default)]
     pub index: Option<usize>,
+    /// Destination folder of a bookmark move; `None` is the bar itself.
+    #[serde(default)]
+    pub parent: Option<u64>,
 }
 
 impl Msg {
