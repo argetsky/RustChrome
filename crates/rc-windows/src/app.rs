@@ -5,20 +5,23 @@
 //! anyway. Handlers capture a tab id, never `self`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use rc_core::bookmarks::{self, BookmarkNode, Bookmarks};
 use rc_core::dashboard::{Dashboard, Row};
 use rc_core::features::{self, SessionState};
 use rc_core::privacy::SessionSeed;
-use rc_core::store::{self, Bookmark, Prefs};
+use rc_core::store::{self, Prefs};
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, ClearBrowsingDataCompletedHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    FaviconChangedEventHandler, GetFaviconCompletedHandler, HistoryChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
     SourceChangedEventHandler, WebMessageReceivedEventHandler,
 };
@@ -83,6 +86,8 @@ struct Tab {
     retries: u8,
     loading: bool,
     is_new_tab: bool,
+    /// The page's favicon as a PNG `data:` URL, straight from the engine.
+    icon: Option<String>,
     /// Id of the most recent main-frame navigation. Completions of older,
     /// superseded navigations (quick Back/Forward, redirects) are ignored.
     nav_id: u64,
@@ -101,12 +106,17 @@ pub struct App {
     pub session: SessionState,
     pub tab_search_open: bool,
     pub tab_search_query: String,
+    /// What is being typed in the omnibox, for bookmark suggestions.
+    omni_query: String,
     pub sites: Vec<rc_core::features::SiteRule>,
     /// Live download operations, so the UI can cancel them.
     pub dl_ops: Vec<(u64, ICoreWebView2DownloadOperation)>,
     /// One-shot message shown as a toast in the UI.
     pub notice: Option<String>,
-    pub bookmarks: Vec<Bookmark>,
+    pub bookmarks: Bookmarks,
+    /// Favicons seen this session, by host, so the bookmarks bar can show
+    /// them. Memory only: writing them to disk would be a browsing history.
+    favicons: HashMap<String, String>,
     pub downloads: Vec<downloads::Item>,
     pub next_dl: u64,
     pub find_open: bool,
@@ -151,10 +161,12 @@ impl App {
             session: SessionState::load(),
             tab_search_open: false,
             tab_search_query: String::new(),
+            omni_query: String::new(),
             sites: features::load_sites(),
             dl_ops: Vec::new(),
             notice: None,
-            bookmarks: store::load_bookmarks(),
+            bookmarks: Bookmarks::load(),
+            favicons: HashMap::new(),
             downloads: Vec::new(),
             next_dl: 1,
             find_open: false,
@@ -359,6 +371,7 @@ impl App {
             retries: 0,
             loading: false,
             is_new_tab: false,
+            icon: None,
             nav_id: 0,
         });
         let becomes_active = activate || self.tabs.len() == 1;
@@ -631,6 +644,16 @@ impl App {
             let mut t = 0i64;
             let _ = wv.add_ProcessFailed(&h, &mut t);
 
+            // -- favicon
+            if let Ok(w15) = wv.cast::<ICoreWebView2_15>() {
+                let h = FaviconChangedEventHandler::create(Box::new(move |_s, _a| {
+                    with_app(move |a| a.on_favicon_changed(id));
+                    Ok(())
+                }));
+                let mut t = 0i64;
+                let _ = w15.add_FaviconChanged(&h, &mut t);
+            }
+
             // -- keyboard
             let h = AcceleratorKeyPressedEventHandler::create(Box::new(move |_s, args| {
                 if let Some(args) = args {
@@ -686,13 +709,13 @@ impl App {
     // ------------------------------------------------------------- navigation
 
     /// Render one of the internal pages the GTK build also has
-    /// (about:rustchrome-bookmarks / -extensions).
+    /// (about:rustchrome-extensions / -privacy). Bookmarks are managed in a
+    /// panel of the trusted UI instead, so a web page can never reach them.
     fn open_internal_page(&mut self, which: &str) {
         let Some(wv) = self.tabs.get(self.active).and_then(|t| t.webview.clone()) else {
             return;
         };
         let html = match which {
-            "bookmarks" => pages::bookmarks_html(&self.bookmarks),
             "extensions" => pages::extensions_html(
                 &store::userscript_files(),
                 &store::userscript_dir().to_string_lossy(),
@@ -701,11 +724,12 @@ impl App {
             _ => return,
         };
         let idx = self.active;
+        let id = self.tabs[idx].id;
+        self.set_tab_icon(id, None);
         self.tabs[idx].is_new_tab = true;
         self.tabs[idx].url.clear();
         self.tabs[idx].wants = Some(String::new());
         self.tabs[idx].title = match which {
-            "bookmarks" => "Bookmarks",
             "extensions" => "Extensions",
             _ => "Privacy",
         }
@@ -893,6 +917,8 @@ impl App {
         self.tabs[idx].url.clear();
         self.tabs[idx].is_new_tab = true;
         self.tabs[idx].title = "New Tab".to_string();
+        let id = self.tabs[idx].id;
+        self.set_tab_icon(id, None);
         let hr = unsafe { wv.NavigateToString(&HSTRING::from(html)) };
         self.trace(&format!(
             "tab {} new tab page: {:?}",
@@ -1262,26 +1288,133 @@ impl App {
 
     // -------------------------------------------------------------- bookmarks
 
-    fn toggle_bookmark(&mut self) {
+    /// Bookmark the active page unless it already is. The star and Ctrl+D then
+    /// open the edit popup, where the bookmark can be renamed, filed in a
+    /// folder or removed; adding is never silently undone by a second press.
+    fn bookmark_current(&mut self) {
         let Some(t) = self.tabs.get(self.active) else {
             return;
         };
         let url = t.url.clone();
-        if url.is_empty() || t.is_new_tab {
+        if url.is_empty() || t.is_new_tab || self.bookmarks.contains_url(&url) {
             return;
         }
-        let title = if t.title.is_empty() {
-            url.clone()
-        } else {
-            t.title.clone()
-        };
-        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
-            self.bookmarks.remove(pos);
-        } else {
-            self.bookmarks.push(Bookmark { title, url });
+        let title = t.title.clone();
+        self.bookmarks.add_link(None, &title, &url);
+        self.bookmarks_changed();
+    }
+
+    fn bookmarks_changed(&mut self) {
+        if let Err(e) = self.bookmarks.save() {
+            self.notice = Some(format!("Could not save bookmarks: {e}"));
         }
-        let _ = store::save_bookmarks(&self.bookmarks);
         self.push_state();
+    }
+
+    /// Ask the UI to show a panel it owns (e.g. after Ctrl+D in a page), and
+    /// give it keyboard focus so the panel can be typed into.
+    fn open_ui_panel(&self, which: &str) {
+        if let Some(ch) = &self.chrome {
+            unsafe {
+                let _ = ch
+                    .controller
+                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+            chrome::post(&ch.webview, &json!({ "action": which }).to_string());
+        }
+    }
+
+    /// Bookmark URLs typed in the editor go through the omnibox rules, so a
+    /// `javascript:` address can never be stored as something to execute.
+    fn bookmark_url(&self, raw: &str) -> Option<String> {
+        let url = rc_core::normalize(raw, &self.prefs.engine);
+        (!url.is_empty()).then_some(url)
+    }
+
+    // --------------------------------------------------------------- favicons
+
+    fn on_favicon_changed(&mut self, id: u64) {
+        let Some(wv) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.webview.clone())
+        else {
+            return;
+        };
+        let Ok(w15) = wv.cast::<ICoreWebView2_15>() else {
+            return;
+        };
+        let mut p = PWSTR::null();
+        let uri = unsafe {
+            if w15.FaviconUri(&mut p).is_ok() {
+                webview::take(p)
+            } else {
+                String::new()
+            }
+        };
+        if uri.is_empty() {
+            self.set_tab_icon(id, None);
+            return;
+        }
+        // GetFavicon hands back the icon the page already downloaded: showing
+        // it costs no request of our own.
+        let h = GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
+            let icon = hr
+                .ok()
+                .and(stream)
+                .and_then(|s| read_stream(&s, MAX_FAVICON_BYTES))
+                .filter(|b| !b.is_empty())
+                .map(|b| rc_core::data_url("image/png", &b));
+            with_app(move |a| a.set_tab_icon(id, icon));
+            Ok(())
+        }));
+        unsafe {
+            let _ = w15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &h);
+        }
+    }
+
+    fn set_tab_icon(&mut self, id: u64, icon: Option<String>) {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        if t.icon == icon {
+            return;
+        }
+        t.icon = icon.clone();
+        let host = if t.is_new_tab {
+            None
+        } else {
+            bookmarks::icon_host(&t.url)
+        };
+        if let (Some(h), Some(i)) = (&host, &icon) {
+            self.favicons.insert(h.clone(), i.clone());
+        }
+        self.post_favicon(id, host.as_deref(), icon.as_deref());
+    }
+
+    /// Icons travel in their own message, once per change, instead of inside
+    /// every state snapshot.
+    fn post_favicon(&self, tab: u64, host: Option<&str>, src: Option<&str>) {
+        if let Some(ch) = &self.chrome {
+            let msg = json!({ "favicon": { "tab": tab, "host": host, "src": src } });
+            chrome::post(&ch.webview, &msg.to_string());
+        }
+    }
+
+    /// The UI page may have started after some icons were sent; replay them.
+    fn resend_favicons(&self) {
+        for (host, src) in &self.favicons {
+            if let Some(ch) = &self.chrome {
+                let msg = json!({ "favicon": { "tab": null, "host": host, "src": src } });
+                chrome::post(&ch.webview, &msg.to_string());
+            }
+        }
+        for t in &self.tabs {
+            if t.icon.is_some() {
+                self.post_favicon(t.id, None, t.icon.as_deref());
+            }
+        }
     }
 
     // -------------------------------------------------------------- downloads
@@ -1462,10 +1595,14 @@ impl App {
                 }
             },
         };
-        match features::parse_bookmarks_file(&source) {
+        match bookmarks::parse_file(&source) {
             Ok(items) => {
-                let (added, skipped) = features::merge_bookmarks(&mut self.bookmarks, items);
-                let _ = store::save_bookmarks(&self.bookmarks);
+                let (added, skipped) = self.bookmarks.merge(items);
+                if let Err(e) = self.bookmarks.save() {
+                    self.notice = Some(format!("Could not save bookmarks: {e}"));
+                    self.push_state();
+                    return;
+                }
                 self.notice = Some(format!(
                     "Imported {added} bookmark(s), skipped {skipped} duplicate(s) from {}",
                     source
@@ -1481,12 +1618,12 @@ impl App {
 
     fn export_bookmarks(&mut self) {
         let dest = downloads::downloads_dir().join("rustchrome-bookmarks.html");
-        let html = features::export_netscape(&self.bookmarks);
+        let html = bookmarks::export_netscape(&self.bookmarks);
         match std::fs::write(&dest, html) {
             Ok(()) => {
                 self.notice = Some(format!(
                     "Exported {} bookmark(s) to {}",
-                    self.bookmarks.len(),
+                    self.bookmarks.links().len(),
                     dest.display()
                 ));
                 downloads::reveal(&dest.to_string_lossy());
@@ -1603,6 +1740,7 @@ impl App {
                     "id": t.id,
                     "title": if t.title.is_empty() { "New Tab" } else { t.title.as_str() },
                     "loading": t.loading,
+                    "has_icon": t.icon.is_some(),
                     "active": i == self.active,
                 })
             })
@@ -1632,16 +1770,12 @@ impl App {
             _ => String::new(),
         };
 
-        let marked = self
-            .bookmarks
-            .iter()
-            .any(|b| !url.is_empty() && b.url == url);
-
-        let bms: Vec<Value> = self
-            .bookmarks
-            .iter()
-            .map(|b| json!({ "title": b.title, "url": b.url }))
-            .collect();
+        let current = self.bookmarks.find_url(&url).and_then(|id| {
+            self.bookmarks.get(id).map(
+                |b| json!({ "id": id, "title": b.title, "parent": self.bookmarks.parent_of(id) }),
+            )
+        });
+        let bms = bookmark_json(self.bookmarks.items());
 
         let downloads: Vec<Value> = self
             .downloads
@@ -1707,7 +1841,8 @@ impl App {
             "can_back": can_back,
             "can_forward": can_forward,
             "loading": loading,
-            "bookmarked": marked,
+            "bookmarked": current.is_some(),
+            "current_bookmark": current,
             "bookmarks": bms,
             "downloads": downloads,
             "engines": engines,
@@ -1730,6 +1865,10 @@ impl App {
             "runtime": self.runtime,
             "closed": closed,
             "tabsearch": { "open": self.tab_search_open, "query": self.tab_search_query, "hits": hits },
+            "omni": {
+                "query": self.omni_query,
+                "suggestions": self.bookmarks.suggest(&self.omni_query, OMNIBOX_SUGGESTIONS),
+            },
             "site_rules": site_rules,
             "custom_engines": custom,
             "notice": self.notice,
@@ -1742,8 +1881,76 @@ impl App {
         let Ok(msg) = serde_json::from_str::<chrome::Msg>(raw) else {
             return;
         };
+        if self.ui_msgs == 0 {
+            self.resend_favicons();
+        }
         self.ui_msgs += 1;
         match msg.cmd.as_str() {
+            "suggest" => {
+                let text = msg.text.unwrap_or_default();
+                if text != self.omni_query {
+                    self.omni_query = text;
+                    self.push_state();
+                }
+            }
+            "opentab" => {
+                if let Some(url) = msg.text.as_deref().and_then(|t| self.bookmark_url(t)) {
+                    self.new_tab(Some(url), true);
+                }
+            }
+            "bmedit" => {
+                if let Some(id) = msg.id {
+                    if let Some(title) = msg.text.as_deref() {
+                        self.bookmarks.rename(id, title);
+                    }
+                    if self.bookmarks.parent_of(id) != msg.parent {
+                        self.bookmarks.move_to(id, msg.parent, usize::MAX);
+                    }
+                    self.bookmarks_changed();
+                }
+            }
+            "bmicon" => {
+                // The UI shrinks a favicon to 32px and offers it for the
+                // bookmarks of that site that still have none.
+                let host = msg.key.as_deref().unwrap_or_default();
+                let src = msg.text.as_deref().unwrap_or_default();
+                if self.bookmarks.fill_icon(host, src) {
+                    self.bookmarks_changed();
+                }
+            }
+            "bmrename" => {
+                if let (Some(id), Some(title)) = (msg.id, msg.text.as_deref()) {
+                    self.bookmarks.rename(id, title);
+                    self.bookmarks_changed();
+                }
+            }
+            "bmseturl" => {
+                let url = msg.text.as_deref().and_then(|t| self.bookmark_url(t));
+                if let (Some(id), Some(url)) = (msg.id, url) {
+                    self.bookmarks.set_url(id, &url);
+                    self.bookmarks_changed();
+                }
+            }
+            "bmremove" => {
+                if let Some(id) = msg.id {
+                    self.bookmarks.remove(id);
+                    self.bookmarks_changed();
+                }
+            }
+            "bmfolder" => {
+                let title = msg.text.unwrap_or_default();
+                self.bookmarks.add_folder(msg.parent, &title);
+                self.bookmarks_changed();
+            }
+            "bmmove" => {
+                if let Some(id) = msg.id {
+                    let index = msg.index.unwrap_or(usize::MAX);
+                    if !self.bookmarks.move_to(id, msg.parent, index) {
+                        self.notice = Some("A folder cannot go inside itself".into());
+                    }
+                    self.bookmarks_changed();
+                }
+            }
             "navigate" => {
                 if let Some(text) = msg.text {
                     self.navigate_active(&text);
@@ -1860,7 +2067,7 @@ impl App {
                 self.set_zoom(base + delta);
             }
             "zoomreset" => self.set_zoom(1.0),
-            "bookmark" => self.toggle_bookmark(),
+            "bookmark" => self.bookmark_current(),
             "setpref" => {
                 let key = msg.key.unwrap_or_default();
                 if let Some(v) = msg.value {
@@ -1952,7 +2159,8 @@ impl App {
             self.close_tab(id);
         }
         self.session.closed.clear();
-        self.bookmarks = store::load_bookmarks();
+        self.bookmarks = Bookmarks::load();
+        self.favicons.clear();
         self.downloads.clear();
         self.find_open = false;
         self.clear_browsing_data();
@@ -2041,7 +2249,8 @@ impl App {
                     return true;
                 }
                 0x44 => {
-                    self.toggle_bookmark();
+                    self.bookmark_current();
+                    self.open_ui_panel("bmedit");
                     return true;
                 }
                 TAB => {
@@ -2284,6 +2493,48 @@ fn show_error_page(ok: bool, status: i32, http: i32) -> bool {
     !ok && http == 0
         && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED.0
         && status != COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN.0
+}
+
+/// Rows in the omnibox drop-down.
+const OMNIBOX_SUGGESTIONS: usize = 6;
+
+/// Upper bound on one favicon; anything larger is not an icon worth a message.
+const MAX_FAVICON_BYTES: usize = 256 * 1024;
+
+/// Drain a COM stream, giving up past `limit` bytes.
+fn read_stream(stream: &windows::Win32::System::Com::IStream, limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut got = 0u32;
+        // SAFETY: `buf` outlives the call and its length is what we pass.
+        let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got)) };
+        if hr.is_err() {
+            return None;
+        }
+        if got == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(&buf[..got as usize]);
+        if out.len() > limit {
+            return None;
+        }
+    }
+}
+
+/// The bookmark tree as the UI consumes it, ids included.
+fn bookmark_json(nodes: &[BookmarkNode]) -> Value {
+    Value::Array(
+        nodes
+            .iter()
+            .map(|n| match &n.url {
+                Some(url) => json!({ "id": n.id, "title": n.title, "url": url, "icon": n.icon }),
+                None => {
+                    json!({ "id": n.id, "title": n.title, "children": bookmark_json(&n.children) })
+                }
+            })
+            .collect(),
+    )
 }
 
 fn build_find_js(term: &str, case: bool, advance: bool) -> String {

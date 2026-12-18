@@ -5,16 +5,13 @@
 //! list, custom search engines, per-site permission rules and the tab-search
 //! matcher. The shells only do presentation.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::store::Bookmark;
 
 // ---------------------------------------------------------------- bookmarks
 
-fn html_unescape(s: &str) -> String {
+pub(crate) fn html_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
@@ -51,40 +48,7 @@ fn html_unescape(s: &str) -> String {
     out
 }
 
-/// Parse a Netscape bookmark file — the format both Chrome and Firefox export.
-pub fn parse_netscape_html(html: &str) -> Vec<Bookmark> {
-    let mut out = Vec::new();
-    let mut rest = html;
-    while let Some(pos) = rest.find("<A ") {
-        rest = &rest[pos + 3..];
-        let Some(tag_end) = rest.find('>') else { break };
-        let attrs = &rest[..tag_end];
-        let body = &rest[tag_end + 1..];
-        let Some(close) = body.find("</A>") else {
-            break;
-        };
-
-        let href = attr_value(attrs, "HREF").or_else(|| attr_value(attrs, "href"));
-        let tags = attr_value(attrs, "TAGS").unwrap_or_default();
-        let title = html_unescape(body[..close].trim());
-        if let Some(url) = href {
-            if !url.is_empty() && !url.starts_with("javascript:") && !url.starts_with("place:") {
-                // A single tag like "unsorted" marks the Firefox "Unsorted
-                // Bookmarks" placeholder rather than a real folder.
-                if !tags.eq_ignore_ascii_case("unsorted") {
-                    out.push(Bookmark {
-                        title: if title.is_empty() { url.clone() } else { title },
-                        url,
-                    });
-                }
-            }
-        }
-        rest = &body[close + 4..];
-    }
-    out
-}
-
-fn attr_value(attrs: &str, name: &str) -> Option<String> {
+pub(crate) fn attr_value(attrs: &str, name: &str) -> Option<String> {
     let lower = attrs.to_ascii_lowercase();
     let needle = name.to_ascii_lowercase();
     let idx = lower.find(&format!("{needle}="))?;
@@ -95,47 +59,6 @@ fn attr_value(attrs: &str, name: &str) -> Option<String> {
     };
     let end = rest.find(quote)?;
     Some(html_unescape(&rest[..end]))
-}
-
-/// Parse Chrome's own `Bookmarks` JSON file (the one inside a profile).
-pub fn parse_chrome_json(json: &str) -> Vec<Bookmark> {
-    let Ok(v) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if let Some(roots) = v.get("roots") {
-        for key in ["bookmark_bar", "other", "synced"] {
-            if let Some(node) = roots.get(key) {
-                walk_chrome_node(node, &mut out, 0);
-            }
-        }
-    }
-    out
-}
-
-fn walk_chrome_node(node: &Value, out: &mut Vec<Bookmark>, depth: usize) {
-    if depth > 32 {
-        return;
-    }
-    if let Some(url) = node.get("url").and_then(|u| u.as_str()) {
-        if !url.is_empty() && !url.starts_with("javascript:") {
-            let title = node
-                .get("name")
-                .and_then(|n| n.as_str())
-                .unwrap_or(url)
-                .to_string();
-            out.push(Bookmark {
-                title,
-                url: url.to_string(),
-            });
-            return;
-        }
-    }
-    if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
-        for child in children {
-            walk_chrome_node(child, out, depth + 1);
-        }
-    }
 }
 
 /// Where Chrome keeps its bookmarks, if it is installed.
@@ -161,71 +84,6 @@ pub fn chrome_bookmarks_path() -> Option<PathBuf> {
         ]
     };
     candidates.into_iter().flatten().find(|p| p.is_file())
-}
-
-/// Sniff the format instead of trusting the extension: exports are often saved
-/// without one, and Chrome's file has no extension at all.
-pub fn parse_bookmarks_file(path: &Path) -> Result<Vec<Bookmark>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let trimmed = text.trim_start();
-    let items = if trimmed.starts_with('{') {
-        parse_chrome_json(&text)
-    } else if text.contains("<A ") || text.contains("<a ") {
-        parse_netscape_html(&text)
-    } else {
-        return Err(format!(
-            "{} is neither a Netscape bookmark file nor a Chrome Bookmarks JSON file",
-            path.display()
-        ));
-    };
-    if items.is_empty() {
-        return Err(format!("no bookmarks found in {}", path.display()));
-    }
-    Ok(items)
-}
-
-/// Merge imported bookmarks into the existing list, skipping duplicates by URL.
-/// Returns (added, skipped).
-pub fn merge_bookmarks(existing: &mut Vec<Bookmark>, incoming: Vec<Bookmark>) -> (usize, usize) {
-    let mut added = 0;
-    let mut skipped = 0;
-    for b in incoming {
-        if existing.iter().any(|e| e.url == b.url) {
-            skipped += 1;
-        } else {
-            existing.push(b);
-            added += 1;
-        }
-    }
-    (added, skipped)
-}
-
-pub fn export_netscape(items: &[Bookmark]) -> String {
-    let mut s = String::from(
-        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
-         <!-- This is an automatically generated file. Do not edit. -->\n\
-         <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
-         <TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
-    );
-    for b in items {
-        s.push_str(&format!(
-            "    <DT><A HREF=\"{}\">{}</A>\n",
-            escape_attr(&b.url),
-            escape_text(&b.title)
-        ));
-    }
-    s.push_str("</DL><p>\n");
-    s
-}
-
-fn escape_attr(s: &str) -> String {
-    s.replace('&', "&amp;").replace('"', "&quot;")
-}
-
-fn escape_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 // ------------------------------------------------------------------ session
@@ -445,63 +303,21 @@ mod tests {
 
     #[test]
     fn parses_chrome_export() {
-        let items = parse_netscape_html(CHROME_HTML);
+        let items = crate::bookmarks::parse_netscape_tree(CHROME_HTML);
         assert_eq!(items.len(), 2, "javascript: entries must be dropped");
-        assert_eq!(items[0].url, "https://example.com/");
+        assert_eq!(items[0].url.as_deref(), Some("https://example.com/"));
         assert_eq!(items[0].title, "Example & Co");
     }
 
     #[test]
     fn parses_firefox_export() {
-        let items = parse_netscape_html(FIREFOX_HTML);
+        let items = crate::bookmarks::parse_netscape_tree(FIREFOX_HTML);
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].title, "Hacker News");
-        assert_eq!(items[0].url, "https://news.ycombinator.com/");
-    }
-
-    #[test]
-    fn parses_chrome_profile_json() {
-        let json = r#"{"roots":{"bookmark_bar":{"children":[
-            {"type":"url","name":"A","url":"https://a.test/"},
-            {"type":"folder","name":"F","children":[
-                {"type":"url","name":"B","url":"https://b.test/"}]}]}}}"#;
-        let items = parse_chrome_json(json);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[1].url, "https://b.test/");
-    }
-
-    #[test]
-    fn merge_skips_duplicates() {
-        let mut existing = vec![Bookmark {
-            title: "A".into(),
-            url: "https://a.test/".into(),
-        }];
-        let incoming = vec![
-            Bookmark {
-                title: "A again".into(),
-                url: "https://a.test/".into(),
-            },
-            Bookmark {
-                title: "B".into(),
-                url: "https://b.test/".into(),
-            },
-        ];
-        let (added, skipped) = merge_bookmarks(&mut existing, incoming);
-        assert_eq!((added, skipped), (1, 1));
-        assert_eq!(existing.len(), 2);
-    }
-
-    #[test]
-    fn export_roundtrips() {
-        let items = vec![Bookmark {
-            title: "Quote \" and &".into(),
-            url: "https://x.test/?a=1&b=2".into(),
-        }];
-        let html = export_netscape(&items);
-        let back = parse_netscape_html(&html);
-        assert_eq!(back.len(), 1);
-        assert_eq!(back[0].url, items[0].url);
-        assert_eq!(back[0].title, items[0].title);
+        assert_eq!(items[0].title, "Menu");
+        let hn = &items[0].children;
+        assert_eq!(hn.len(), 1, "the unsorted place: entry is dropped");
+        assert_eq!(hn[0].title, "Hacker News");
+        assert_eq!(hn[0].url.as_deref(), Some("https://news.ycombinator.com/"));
     }
 
     #[test]

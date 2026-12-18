@@ -118,20 +118,96 @@
   #avatar:hover { box-shadow: 0 0 0 2px rgba(26,115,232,.35); }
   #star.on { color: #f9ab00; }
 
+  /* bookmark suggestions under the omnibox; in the flow, so the page moves
+     down rather than being covered by an opaque UI webview */
+  #omni-suggest { background: var(--toolbar); padding: 2px 0 6px; border-bottom: 1px solid var(--sep); }
+  .sug {
+    display: flex; align-items: center; gap: 10px; width: 100%;
+    padding: 6px 18px 6px 118px; font-size: 13px; color: var(--menu-fg); text-align: left;
+  }
+  .sug:hover, .sug.sel { background: var(--menu-hover); }
+  .sug img { width: 16px; height: 16px; flex: 0 0 auto; object-fit: contain; }
+  .sug .t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sug .u {
+    flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--btn-fg); font-size: 12px;
+  }
+
   /* the 2px progress line the GTK build draws above the page */
   #progress { height: 2px; background: transparent; overflow: hidden; }
   #progress.on { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity: .25 } 50% { opacity: 1 } }
 
+  .tab .favicon { width: 16px; height: 16px; flex: 0 0 auto; object-fit: contain; }
+  .tab .globe { flex: 0 0 auto; opacity: .8; }
+
   /* bookmarks bar */
-  #bookmarks { display: flex; align-items: center; padding: 0 6px 4px; background: var(--toolbar); }
+  #bookmarks {
+    display: flex; align-items: center; padding: 0 6px 4px; background: var(--toolbar);
+    position: relative; overflow: hidden; min-height: 30px;
+  }
   #bookmarks.hidden, #findbar.hidden, .hidden { display: none !important; }
   .bm {
-    display: flex; align-items: center; gap: 6px; max-width: 200px;
+    display: flex; align-items: center; gap: 6px; max-width: 200px; flex: 0 0 auto;
     padding: 4px 8px; border-radius: 4px; color: var(--bm-fg); font-size: 12px;
   }
-  .bm:hover { background: var(--bm-hover); }
+  .bm:hover, .bm.open { background: var(--bm-hover); }
   .bm span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bm img, .bm-menu img, .bmrow img { width: 16px; height: 16px; flex: 0 0 auto; object-fit: contain; }
+  .bm.drop-before { box-shadow: inset 2px 0 0 var(--accent); }
+  .bm.drop-after { box-shadow: inset -2px 0 0 var(--accent); }
+  #bookmarks.menus-open { z-index: 21; }  /* above the scrim, so another folder can be opened */
+  .drop-into { background: var(--bm-hover) !important; outline: 1px solid var(--accent); outline-offset: -1px; }
+  .dragging { opacity: .45; }
+
+  /* folder menus opened from the bar, cascading to the right */
+  .panel.bm-menu { min-width: 220px; max-width: 360px; padding: 6px 0; overflow-y: auto; z-index: 25; }
+  .bm-menu .item { padding: 6px 12px; }
+  .bm-menu .lbl { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .bm-menu .lbl span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bm-menu .item.open { background: var(--menu-hover); }
+
+  /* bookmark manager */
+  #panel-bookmarks {
+    top: 74px; left: 50%; transform: translateX(-50%);
+    width: 700px; max-width: calc(100vw - 24px); max-height: calc(100vh - 96px);
+    display: flex; flex-direction: column;
+  }
+  .bm-tools { display: flex; align-items: center; gap: 10px; padding: 4px 18px 10px; }
+  #bm-tree { overflow: auto; flex: 1 1 auto; min-height: 140px; padding: 0 0 10px; border-top: 1px solid var(--sep); }
+  .bmrow {
+    display: flex; align-items: center; gap: 6px; min-height: 32px;
+    padding: 4px 12px; font-size: 13px; color: var(--menu-fg);
+  }
+  .bmrow:hover { background: var(--menu-hover); }
+  .bmrow.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
+  .bmrow.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
+  .bmrow .twisty { width: 16px; flex: 0 0 auto; text-align: center; color: var(--btn-fg); }
+  .bmrow .t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bmrow .u {
+    flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--btn-fg); font-size: 11px;
+  }
+  .bmrow .acts { display: flex; gap: 2px; flex: 0 0 auto; visibility: hidden; }
+  .bmrow:hover .acts, .bmrow.editing .acts { visibility: visible; }
+  .bmrow .field { padding: 3px 8px; }
+
+  .field {
+    min-width: 0; padding: 6px 10px; font: inherit; font-size: 13px;
+    background: var(--url-bg); color: var(--url-fg);
+    border: 1px solid var(--sep); border-radius: 6px; outline: none;
+  }
+  .field:focus { border-color: var(--url-border); }
+  .btnrow { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; }
+  .btn { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--sep); color: var(--menu-fg); font-size: 13px; }
+  .btn:hover { background: var(--menu-hover); }
+  .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .stack { display: flex; flex-direction: column; gap: 6px; padding: 4px 18px; font-size: 12px; color: var(--btn-fg); }
+
+  #bm-edit { top: 74px; right: 60px; width: 340px; }
+  #bm-ctx { width: 240px; padding: 6px 0; z-index: 26; }
+  #bm-dialog { top: 22%; left: 50%; transform: translateX(-50%); width: 400px; z-index: 30; }
 
   /* find bar */
   #findbar {
@@ -243,6 +319,8 @@
     </button>
   </div>
 
+  <div id="omni-suggest" class="hidden" role="listbox" aria-label="Bookmark suggestions"></div>
+
   <div id="bookmarks"></div>
 
   <div id="findbar" class="hidden">
@@ -271,7 +349,7 @@
   <button class="item" data-act="zreset"><span>Reset zoom</span><span class="key" id="zoomlabel">(100%)</span></button>
   <div class="sep"></div>
   <button class="item" data-act="downloads-folder"><span>Downloads folder</span></button>
-  <button class="item" data-act="page-bookmarks"><span>Bookmarks</span></button>
+  <button class="item" data-act="page-bookmarks"><span>Bookmark manager</span><span class="key">Ctrl+Shift+O</span></button>
   <button class="item" data-act="page-extensions"><span>Extensions</span></button>
   <button class="item" data-act="page-privacy"><span>Privacy</span></button>
   <button class="item" data-act="downloads"><span>Downloads</span><span class="key" id="dlcount"></span></button>
@@ -388,6 +466,41 @@
   <div id="dl-list"></div>
 </div>
 
+<div id="panel-bookmarks" class="panel hidden">
+  <div class="panel-head"><span>Bookmarks</span><button class="fb" data-close="panel-bookmarks">✕</button></div>
+  <div class="bm-tools">
+    <input id="bm-search" class="field" style="flex:1" placeholder="Search bookmarks" spellcheck="false" aria-label="Search bookmarks">
+    <button class="btn" id="bm-newfolder">New folder</button>
+  </div>
+  <div id="bm-tree" role="tree"></div>
+</div>
+
+<div id="bm-edit" class="panel hidden">
+  <div class="panel-head"><span id="bm-edit-head">Bookmark added</span><button class="fb" data-close="bm-edit">✕</button></div>
+  <div class="stack">
+    <label for="bm-edit-name">Name</label>
+    <input id="bm-edit-name" class="field" spellcheck="false">
+    <label for="bm-edit-folder">Folder</label>
+    <select id="bm-edit-folder" class="field"></select>
+  </div>
+  <div class="btnrow">
+    <button class="btn" id="bm-edit-remove">Remove</button>
+    <button class="btn primary" id="bm-edit-done">Done</button>
+  </div>
+</div>
+
+<div id="bm-menus"></div>
+<div id="bm-ctx" class="panel hidden"></div>
+
+<div id="bm-dialog" class="panel hidden">
+  <div class="panel-head"><span id="bm-dialog-title"></span></div>
+  <div class="stack" id="bm-dialog-fields"></div>
+  <div class="btnrow">
+    <button class="btn" id="bm-dialog-cancel">Cancel</button>
+    <button class="btn primary" id="bm-dialog-ok">Save</button>
+  </div>
+</div>
+
 <div id="toast" class="hidden"></div>
 
 <script>
@@ -404,7 +517,32 @@
   let lastNotice = null;
   let menuOpen = false;
   let tsSel = 0;
+  let editingId = null;   // bookmark being edited inline in the manager
+  let dragId = null;      // bookmark being dragged
+  let bmIndex = new Map(); // id -> { node, parent, index }
+  let lastBarKey = "";
+  let lastTreeKey = "";
+  let bmEditFilled = null;
+  let dialogOk = null;
+  const expanded = new Set();
+  let omniSel = -1;       // highlighted suggestion, -1 for none
+  let omniItems = [];
+  let lastOmniKey = "";
+  let omniDismissed = null; // text for which Escape closed the list
 
+  // Every overlay the UI can show. While one is open the UI webview grows to
+  // cover the window (see reportHeight), so this list must stay complete.
+  const PANELS = ["menu", "panel-settings", "panel-downloads", "panel-closed", "tabsearch",
+                  "panel-bookmarks", "bm-edit", "bm-ctx", "bm-dialog"];
+  // Menu entries that open a panel of their own instead of just acting.
+  const OPENS_PANEL = new Set(["downloads", "settings", "closed", "tabsearch", "page-bookmarks"]);
+
+  const tabIcons = {};   // tab id -> data: URL
+  const hostIcons = {};  // host -> data: URL, this session only
+  let iconsVersion = 0;
+
+  const ICON_GLOBE =
+    '<svg class="globe" width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M1.8 8h12.4M8 1.8c1.8 1.9 2.6 4 2.6 6.2S9.8 12.3 8 14.2M8 1.8C6.2 3.7 5.4 5.8 5.4 8s.8 4.3 2.6 6.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
   const ICON_FOLDER =
     '<svg width="14" height="14" viewBox="0 0 16 16"><path d="M1.5 4.2A1.2 1.2 0 0 1 2.7 3h3.1l1.3 1.5h5.9a1.2 1.2 0 0 1 1.2 1.2v6.1a1.2 1.2 0 0 1-1.2 1.2H2.7a1.2 1.2 0 0 1-1.2-1.2z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>';
 
@@ -423,6 +561,14 @@
         const sp = document.createElement("div");
         sp.className = "spinner";
         el.appendChild(sp);
+      } else if (t.has_icon && tabIcons[t.id]) {
+        const img = document.createElement("img");
+        img.className = "favicon";
+        img.alt = "";
+        img.src = tabIcons[t.id];
+        el.appendChild(img);
+      } else {
+        el.insertAdjacentHTML("beforeend", ICON_GLOBE);
       }
       const title = document.createElement("span");
       title.className = "title";
@@ -464,24 +610,8 @@
     $("themelabel").textContent = "Theme: " + (themeCur ? themeCur[1] : s.prefs.theme);
     $("progress").classList.toggle("on", !!s.loading);
 
-    const bar = $("bookmarks");
-    bar.textContent = "";
-    if (!s.prefs.show_bookmarks || s.bookmarks.length === 0) {
-      bar.classList.add("hidden");
-    } else {
-      bar.classList.remove("hidden");
-      for (const b of s.bookmarks.slice(0, 14)) {
-        const el = document.createElement("button");
-        el.className = "bm";
-        el.title = b.url;
-        el.innerHTML = ICON_FOLDER;
-        const label = document.createElement("span");
-        label.textContent = b.title || b.url;
-        el.appendChild(label);
-        el.addEventListener("click", () => post({ cmd: "navigate", text: b.url }));
-        bar.appendChild(el);
-      }
-    }
+    renderBookmarks(s);
+    renderSuggestions(s);
 
     const fb = $("findbar");
     fb.classList.toggle("hidden", !s.find.open);
@@ -570,6 +700,650 @@
     renderDownloads(s.downloads);
     reportHeight();
   }
+
+
+  // ------------------------------------------------------------ bookmarks
+
+  function indexTree(nodes, parent, out) {
+    nodes.forEach((n, i) => {
+      out.set(n.id, { node: n, parent, index: i });
+      if (n.children) indexTree(n.children, n.id, out);
+    });
+    return out;
+  }
+  function folderList(nodes, depth, out) {
+    out = out || [];
+    for (const n of nodes) {
+      if (n.children) {
+        out.push([n.id, n.title, depth || 0]);
+        folderList(n.children, (depth || 0) + 1, out);
+      }
+    }
+    return out;
+  }
+  function flattenLinks(nodes, out) {
+    out = out || [];
+    for (const n of nodes) {
+      if (n.children) flattenLinks(n.children, out); else out.push(n.url);
+    }
+    return out;
+  }
+  // Same key as rc_core::bookmarks::icon_host: host without "www.".
+  function hostOf(url) {
+    try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ""); } catch (e) { return ""; }
+  }
+  function addIcon(el, n) {
+    if (n.children) { el.insertAdjacentHTML("beforeend", ICON_FOLDER); return; }
+    const src = n.icon || hostIcons[hostOf(n.url)];
+    if (!src) { el.insertAdjacentHTML("beforeend", ICON_GLOBE); return; }
+    const img = document.createElement("img");
+    img.alt = "";
+    img.src = src;
+    el.appendChild(img);
+  }
+  function openLink(url, newTab) {
+    closePanels();
+    post(newTab ? { cmd: "opentab", text: url } : { cmd: "navigate", text: url });
+  }
+
+  function onFavicon(f) {
+    if (f.tab != null) {
+      if (f.src) tabIcons[f.tab] = f.src; else delete tabIcons[f.tab];
+      const t = state && state.tabs.find((x) => x.id === f.tab);
+      if (t) t.has_icon = !!f.src;
+    }
+    if (f.host && f.src) {
+      shrinkIcon(f.src, (small) => {
+        if (hostIcons[f.host] === small) return;
+        hostIcons[f.host] = small;
+        iconsVersion++;
+        if (state) render(state);
+      });
+    }
+    if (state) render(state);
+  }
+
+  // Favicons can be large; bookmarks keep a 32px PNG.
+  function shrinkIcon(src, done) {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const c = document.createElement("canvas");
+        c.width = c.height = 32;
+        c.getContext("2d").drawImage(img, 0, 0, 32, 32);
+        done(c.toDataURL("image/png"));
+      } catch (e) {}
+    };
+    img.src = src;
+  }
+
+  // Offer a seen icon to the bookmarks of that site that have none. Asked
+  // once per bookmark: Rust refuses anything it will not store.
+  const iconAsked = new Set();
+  function offerIcons(nodes) {
+    for (const n of nodes) {
+      if (n.children) { offerIcons(n.children); continue; }
+      const host = hostOf(n.url);
+      const key = n.id + "|" + host;
+      if (n.icon || !hostIcons[host] || iconAsked.has(key)) continue;
+      iconAsked.add(key);
+      post({ cmd: "bmicon", key: host, text: hostIcons[host] });
+    }
+  }
+
+  function renderBookmarks(s) {
+    bmIndex = indexTree(s.bookmarks || [], null, new Map());
+    offerIcons(s.bookmarks || []);
+    renderBar(s);
+    if (!$("panel-bookmarks").classList.contains("hidden")) renderTree(false);
+    if (!$("bm-edit").classList.contains("hidden")) fillBookmarkEdit();
+  }
+
+  // The bar shows the top level of the tree; what does not fit goes into a
+  // "»" menu, as in Chrome.
+  function renderBar(s) {
+    const bar = $("bookmarks");
+    const show = !!s.prefs.show_bookmarks && s.bookmarks.length > 0;
+    bar.classList.toggle("hidden", !show);
+    if (!show) { lastBarKey = ""; return; }
+    const key = JSON.stringify(s.bookmarks) + "|" + iconsVersion + "|" + bar.clientWidth;
+    if (key === lastBarKey || dragId !== null) return;
+    lastBarKey = key;
+    bar.textContent = "";
+    for (const n of s.bookmarks) bar.appendChild(barItem(n));
+    const limit = bar.clientWidth - 36;
+    const overflow = [];
+    for (const el of Array.from(bar.children)) {
+      if (overflow.length || el.offsetLeft + el.offsetWidth > limit) {
+        const loc = bmIndex.get(Number(el.dataset.id));
+        if (loc) overflow.push(loc.node);
+        el.remove();
+      }
+    }
+    if (overflow.length) {
+      const more = document.createElement("button");
+      more.className = "bm";
+      more.style.marginLeft = "auto";
+      more.textContent = "»";
+      more.title = "More bookmarks";
+      more.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (more.classList.contains("open")) closePanels();
+        else openFolderMenu(overflow, more.getBoundingClientRect(), 0, more);
+      });
+      bar.appendChild(more);
+    }
+  }
+
+  function barItem(n) {
+    const el = document.createElement("button");
+    el.className = "bm";
+    el.dataset.id = n.id;
+    el.title = n.children ? n.title : (n.title + "\n" + n.url);
+    addIcon(el, n);
+    const label = document.createElement("span");
+    label.textContent = n.title || n.url || "";
+    el.appendChild(label);
+    if (n.children) {
+      const open = () => openFolderMenu(n.children, el.getBoundingClientRect(), 0, el);
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (el.classList.contains("open")) closePanels(); else open();
+      });
+      // Once one folder is open, hovering another switches to it.
+      el.addEventListener("mouseenter", () => {
+        if ($("bm-menus").childElementCount && !el.classList.contains("open")) open();
+      });
+    } else {
+      el.addEventListener("click", (e) => openLink(n.url, e.ctrlKey || e.metaKey));
+      el.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); openLink(n.url, true); } });
+    }
+    el.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openCtx(n, e.clientX, e.clientY); });
+    makeDraggable(el, n.id, "x");
+    return el;
+  }
+
+  function closeFolderMenus(level) {
+    for (const m of Array.from($("bm-menus").children)) {
+      if (Number(m.dataset.level) >= level) m.remove();
+    }
+    if (level === 0) {
+      for (const o of document.querySelectorAll(".bm.open")) o.classList.remove("open");
+      $("bookmarks").classList.remove("menus-open");
+    }
+  }
+
+  function placeAt(el, left, top, anchor) {
+    const w = el.offsetWidth;
+    if (left + w > window.innerWidth - 4) {
+      left = anchor ? Math.max(4, anchor.left - w + 4) : Math.max(4, window.innerWidth - w - 4);
+    }
+    el.style.left = Math.round(left) + "px";
+    el.style.top = Math.round(top) + "px";
+    // vh, not innerHeight: the UI webview is about to grow to the window.
+    el.style.maxHeight = "calc(100vh - " + (Math.round(top) + 12) + "px)";
+  }
+
+  function openFolderMenu(nodes, rect, level, owner) {
+    closeFolderMenus(level);
+    if (level > 0 && owner) {
+      for (const o of owner.parentElement.querySelectorAll(".item.open")) o.classList.remove("open");
+    }
+    if (owner) owner.classList.add("open");
+    const m = document.createElement("div");
+    m.className = "panel bm-menu";
+    m.dataset.level = level;
+    if (!nodes.length) {
+      const e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = "(empty)";
+      m.appendChild(e);
+    }
+    for (const n of nodes) m.appendChild(menuItem(n, level));
+    $("bm-menus").appendChild(m);
+    $("bookmarks").classList.add("menus-open");
+    if (level === 0) placeAt(m, rect.left, rect.bottom + 2, null);
+    else placeAt(m, rect.right - 4, rect.top - 6, rect);
+    $("scrim").classList.add("show");
+    reportHeight();
+  }
+
+  function menuItem(n, level) {
+    const b = document.createElement("button");
+    b.className = "item";
+    b.dataset.id = n.id;
+    const lbl = document.createElement("span");
+    lbl.className = "lbl";
+    addIcon(lbl, n);
+    const t = document.createElement("span");
+    t.textContent = n.title || n.url;
+    lbl.appendChild(t);
+    b.appendChild(lbl);
+    if (n.children) {
+      const arrow = document.createElement("span");
+      arrow.className = "key";
+      arrow.textContent = "›";
+      b.appendChild(arrow);
+      const open = () => {
+        if (!b.classList.contains("open")) openFolderMenu(n.children, b.getBoundingClientRect(), level + 1, b);
+      };
+      b.addEventListener("mouseenter", open);
+      b.addEventListener("click", (e) => { e.stopPropagation(); open(); });
+    } else {
+      b.title = n.url;
+      b.addEventListener("mouseenter", () => {
+        closeFolderMenus(level + 1);
+        for (const o of b.parentElement.querySelectorAll(".item.open")) o.classList.remove("open");
+      });
+      b.addEventListener("click", (e) => openLink(n.url, e.ctrlKey || e.metaKey));
+      b.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); openLink(n.url, true); } });
+    }
+    b.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openCtx(n, e.clientX, e.clientY); });
+    makeDraggable(b, n.id, "y");
+    return b;
+  }
+
+  // -- right-click menu on a bookmark or folder
+
+  function openCtx(n, x, y) {
+    const c = $("bm-ctx");
+    c.textContent = "";
+    const loc = bmIndex.get(n.id);
+    const parent = loc ? loc.parent : null;
+    const add = (label, fn) => {
+      const b = document.createElement("button");
+      b.className = "item";
+      b.textContent = label;
+      b.addEventListener("click", (e) => { e.stopPropagation(); fn(); });
+      c.appendChild(b);
+    };
+    const sep = () => { const d = document.createElement("div"); d.className = "sep"; c.appendChild(d); };
+    if (n.children) {
+      const links = flattenLinks(n.children);
+      if (links.length) {
+        add("Open all (" + links.length + ") in new tabs", () => {
+          closePanels();
+          for (const u of links.slice(0, 30)) post({ cmd: "opentab", text: u });
+        });
+      }
+      add("Rename…", () => editNode(n));
+    } else {
+      add("Open", () => openLink(n.url, false));
+      add("Open in new tab", () => openLink(n.url, true));
+      sep();
+      add("Edit…", () => editNode(n));
+    }
+    add("Delete", () => deleteNode(n));
+    sep();
+    add("New folder…", () => { leaveMenus(); askFolder(n.children ? n.id : parent); });
+    add("Bookmark manager", () => openManager());
+    c.classList.remove("hidden");
+    placeAt(c, x, y, null);
+    showOverlay("bm-ctx");
+  }
+
+  // Hide the right-click menu and folder menus without collapsing the UI
+  // webview: a dialog is about to replace them.
+  function leaveMenus() {
+    $("bm-ctx").classList.add("hidden");
+    closeFolderMenus(0);
+  }
+
+  function editNode(n) {
+    leaveMenus();
+    const fields = [{ label: "Name", value: n.title }];
+    if (!n.children) fields.push({ label: "URL", value: n.url });
+    askDialog(n.children ? "Rename folder" : "Edit bookmark", fields, (v) => {
+      if (v[0].trim() && v[0] !== n.title) post({ cmd: "bmrename", id: n.id, text: v[0] });
+      if (!n.children && v[1].trim() && v[1] !== n.url) post({ cmd: "bmseturl", id: n.id, text: v[1] });
+    });
+  }
+
+  function deleteNode(n) {
+    const count = n.children ? flattenLinks(n.children).length : 0;
+    if (!n.children || !n.children.length) {
+      closePanelsUnlessManager();
+      post({ cmd: "bmremove", id: n.id });
+      return;
+    }
+    leaveMenus();
+    askDialog("Delete “" + n.title + "” and the " + count + " bookmark(s) inside it?", [], () => {
+      post({ cmd: "bmremove", id: n.id });
+    }, "Delete");
+  }
+
+  function closePanelsUnlessManager() {
+    if ($("panel-bookmarks").classList.contains("hidden")) closePanels();
+    else { leaveMenus(); hideOverlay("bm-ctx"); }
+  }
+
+  function askFolder(parent) {
+    askDialog("New folder", [{ label: "Name", value: "New folder" }], (v) => {
+      post({ cmd: "bmfolder", parent: parent == null ? null : parent, text: v[0] });
+      if (parent != null) expanded.add(parent);
+    });
+  }
+
+  // A small modal form; WebView2's own prompt() would be clipped to the UI
+  // webview's height when no panel is open.
+  function askDialog(title, fields, ok, okLabel) {
+    $("bm-dialog-title").textContent = title;
+    $("bm-dialog-ok").textContent = okLabel || "Save";
+    const box = $("bm-dialog-fields");
+    box.textContent = "";
+    const inputs = fields.map((f) => {
+      const l = document.createElement("label");
+      l.textContent = f.label;
+      const i = document.createElement("input");
+      i.className = "field";
+      i.spellcheck = false;
+      i.value = f.value || "";
+      i.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); $("bm-dialog-ok").click(); }
+      });
+      box.appendChild(l);
+      box.appendChild(i);
+      return i;
+    });
+    box.classList.toggle("hidden", !inputs.length);
+    dialogOk = () => ok(inputs.map((i) => i.value));
+    showOverlay("bm-dialog");
+    setTimeout(() => {
+      if (inputs.length) { inputs[0].focus(); inputs[0].select(); } else $("bm-dialog-ok").focus();
+    }, 0);
+  }
+  $("bm-dialog-ok").addEventListener("click", () => {
+    const f = dialogOk;
+    dialogOk = null;
+    hideOverlay("bm-dialog");
+    if (f) f();
+  });
+  $("bm-dialog-cancel").addEventListener("click", () => { dialogOk = null; hideOverlay("bm-dialog"); });
+
+  // -- drag and drop, shared by the bar, the folder menus and the manager
+
+  function isInside(id, ancestorId) {
+    let cur = bmIndex.get(id);
+    while (cur && cur.parent !== null) {
+      if (cur.parent === ancestorId) return true;
+      cur = bmIndex.get(cur.parent);
+    }
+    return false;
+  }
+  function dropZone(el, targetId, e, axis) {
+    if (dragId === null || targetId === dragId || isInside(targetId, dragId)) return null;
+    const t = bmIndex.get(targetId);
+    if (!t) return null;
+    const r = el.getBoundingClientRect();
+    const f = axis === "x" ? (e.clientX - r.left) / r.width : (e.clientY - r.top) / r.height;
+    if (t.node.children) {
+      if (f < 0.25) return "before";
+      if (f > 0.75) return "after";
+      return "into";
+    }
+    return f < 0.5 ? "before" : "after";
+  }
+  function clearDropMarks() {
+    for (const el of document.querySelectorAll(".drop-before, .drop-after, .drop-into")) {
+      el.classList.remove("drop-before", "drop-after", "drop-into");
+    }
+  }
+  function moveBookmark(id, targetId, where) {
+    const t = bmIndex.get(targetId);
+    if (!t) return;
+    if (where === "into") {
+      post({ cmd: "bmmove", id, parent: targetId });
+      expanded.add(targetId);
+    } else {
+      post({ cmd: "bmmove", id, parent: t.parent, index: t.index + (where === "after" ? 1 : 0) });
+    }
+  }
+  function makeDraggable(el, id, axis) {
+    el.draggable = true;
+    el.addEventListener("dragstart", (e) => {
+      dragId = id;
+      el.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", String(id));
+    });
+    el.addEventListener("dragend", () => {
+      dragId = null;
+      el.classList.remove("dragging");
+      clearDropMarks();
+      lastBarKey = "";
+      lastTreeKey = "";
+      if (state) render(state);
+    });
+    // An item always swallows the event, even when it refuses the drop:
+    // otherwise it would bubble to the "end of the bar" zone behind it.
+    el.addEventListener("dragover", (e) => {
+      if (dragId === null) return;
+      e.stopPropagation();
+      clearDropMarks();
+      const where = dropZone(el, id, e, axis);
+      if (!where) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      el.classList.add("drop-" + where);
+    });
+    el.addEventListener("drop", (e) => {
+      if (dragId === null) return;
+      e.stopPropagation();
+      const where = dropZone(el, id, e, axis);
+      if (!where) return;
+      e.preventDefault();
+      const dragged = dragId;
+      clearDropMarks();
+      moveBookmark(dragged, id, where);
+    });
+  }
+  // Dropping on empty space sends the bookmark to the end of the bar.
+  for (const zone of ["bookmarks", "bm-tree"]) {
+    $(zone).addEventListener("dragover", (e) => {
+      if (dragId === null) return;
+      e.preventDefault();
+      clearDropMarks();
+    });
+    $(zone).addEventListener("drop", (e) => {
+      if (dragId === null || !state) return;
+      e.preventDefault();
+      post({ cmd: "bmmove", id: dragId, parent: null, index: state.bookmarks.length });
+    });
+  }
+
+  // -- bookmark manager
+
+  function openManager() {
+    openPanel("panel-bookmarks");
+    $("bm-search").value = "";
+    lastTreeKey = "";
+    renderTree(true);
+    setTimeout(() => $("bm-search").focus(), 0);
+  }
+
+  function renderTree(force) {
+    if (editingId !== null || dragId !== null) return;
+    const q = $("bm-search").value.trim().toLowerCase();
+    const nodes = state ? state.bookmarks : [];
+    const key = JSON.stringify(nodes) + "|" + iconsVersion + "|" + q + "|" + Array.from(expanded).join(",");
+    if (!force && key === lastTreeKey) return;
+    lastTreeKey = key;
+    const tree = $("bm-tree");
+    const scroll = tree.scrollTop;
+    tree.textContent = "";
+    const empty = (text) => {
+      const e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = text;
+      tree.appendChild(e);
+    };
+    if (q) {
+      const hits = [];
+      const walk = (list) => {
+        for (const n of list) {
+          if (n.children) walk(n.children);
+          else if ((n.title + " " + n.url).toLowerCase().includes(q)) hits.push(n);
+        }
+      };
+      walk(nodes);
+      for (const n of hits) tree.appendChild(treeRow(n, 0, false));
+      if (!hits.length) empty("No matching bookmarks.");
+    } else {
+      const walk = (list, depth) => {
+        for (const n of list) {
+          tree.appendChild(treeRow(n, depth, true));
+          if (n.children && expanded.has(n.id)) walk(n.children, depth + 1);
+        }
+      };
+      walk(nodes, 0);
+      if (!nodes.length) empty("No bookmarks yet. Use the star in the toolbar, or import them in Settings.");
+    }
+    tree.scrollTop = scroll;
+  }
+
+  const ICON_EDIT =
+    '<svg width="14" height="14" viewBox="0 0 16 16"><path d="M10.6 2.6l2.8 2.8-7.9 7.9H2.7v-2.8z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>';
+  const ICON_DELETE =
+    '<svg width="14" height="14" viewBox="0 0 16 16"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>';
+
+  function treeRow(n, depth, dnd) {
+    const r = document.createElement("div");
+    r.className = "bmrow";
+    r.dataset.id = n.id;
+    r.setAttribute("role", "treeitem");
+    r.style.paddingLeft = (12 + depth * 20) + "px";
+    const tw = document.createElement("span");
+    tw.className = "twisty";
+    if (n.children) {
+      r.setAttribute("aria-expanded", expanded.has(n.id) ? "true" : "false");
+      tw.textContent = expanded.has(n.id) ? "▾" : "▸";
+    }
+    r.appendChild(tw);
+    addIcon(r, n);
+    const t = document.createElement("span");
+    t.className = "t";
+    t.textContent = n.title || n.url;
+    r.appendChild(t);
+    const u = document.createElement("span");
+    u.className = "u";
+    u.textContent = n.children ? n.children.length + (n.children.length === 1 ? " item" : " items") : n.url;
+    r.appendChild(u);
+
+    const acts = document.createElement("span");
+    acts.className = "acts";
+    const act = (svg, label, fn) => {
+      const b = document.createElement("button");
+      b.className = "fb";
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      b.innerHTML = svg;
+      b.addEventListener("click", (e) => { e.stopPropagation(); fn(); });
+      acts.appendChild(b);
+    };
+    act(ICON_EDIT, n.children ? "Rename" : "Edit", () => startEdit(r, n));
+    act(ICON_DELETE, "Delete", () => deleteNode(n));
+    r.appendChild(acts);
+
+    if (n.children) {
+      r.addEventListener("click", () => {
+        if (expanded.has(n.id)) expanded.delete(n.id); else expanded.add(n.id);
+        renderTree(true);
+      });
+    } else {
+      r.addEventListener("click", (e) => openLink(n.url, e.ctrlKey || e.metaKey));
+      r.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); openLink(n.url, true); } });
+    }
+    r.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openCtx(n, e.clientX, e.clientY); });
+    if (dnd) makeDraggable(r, n.id, "y");
+    return r;
+  }
+
+  // Inline editing: Enter saves, Escape cancels.
+  function startEdit(r, n) {
+    editingId = n.id;
+    r.classList.add("editing");
+    r.draggable = false;
+    const mk = (value, flex) => {
+      const i = document.createElement("input");
+      i.className = "field";
+      i.spellcheck = false;
+      i.value = value;
+      i.style.flex = flex;
+      i.addEventListener("click", (e) => e.stopPropagation());
+      i.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); commit(); }
+        else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(); }
+      });
+      return i;
+    };
+    const name = mk(n.title, "1 1 0");
+    r.querySelector(".t").replaceWith(name);
+    let url = null;
+    if (!n.children) {
+      url = mk(n.url, "2 1 0");
+      r.querySelector(".u").replaceWith(url);
+    }
+    const finish = () => { editingId = null; renderTree(true); };
+    const commit = () => {
+      if (name.value.trim() && name.value !== n.title) post({ cmd: "bmrename", id: n.id, text: name.value });
+      if (url && url.value.trim() && url.value !== n.url) post({ cmd: "bmseturl", id: n.id, text: url.value });
+      finish();
+    };
+    name.focus();
+    name.select();
+  }
+
+  $("bm-search").addEventListener("input", () => renderTree(true));
+  $("bm-newfolder").addEventListener("click", () => askFolder(null));
+
+  // -- star / Ctrl+D: bookmark the page, then offer name and folder
+
+  function openBookmarkEdit() {
+    if (!state || !state.url) { toast("This page can't be bookmarked"); return; }
+    $("bm-edit-head").textContent = state.bookmarked ? "Edit bookmark" : "Bookmark added";
+    if (!state.bookmarked) post({ cmd: "bookmark" });
+    bmEditFilled = null;
+    openPanel("bm-edit");
+    fillBookmarkEdit();
+  }
+  function fillBookmarkEdit() {
+    const cur = state && state.current_bookmark;
+    if (!cur || bmEditFilled === cur.id) return;
+    bmEditFilled = cur.id;
+    $("bm-edit-name").value = cur.title;
+    const sel = $("bm-edit-folder");
+    sel.textContent = "";
+    const opt = (value, label) => {
+      const o = document.createElement("option");
+      o.value = value;
+      o.textContent = label;
+      sel.appendChild(o);
+    };
+    opt("", "Bookmarks bar");
+    for (const [id, title, depth] of folderList(state.bookmarks)) {
+      opt(String(id), "\u00a0\u00a0\u00a0".repeat(depth + 1) + title);
+    }
+    sel.value = cur.parent == null ? "" : String(cur.parent);
+    setTimeout(() => { $("bm-edit-name").focus(); $("bm-edit-name").select(); }, 0);
+  }
+  $("bm-edit-done").addEventListener("click", () => {
+    const cur = state && state.current_bookmark;
+    if (cur) {
+      const v = $("bm-edit-folder").value;
+      post({ cmd: "bmedit", id: cur.id, text: $("bm-edit-name").value, parent: v ? Number(v) : null });
+    }
+    closePanels();
+  });
+  $("bm-edit-remove").addEventListener("click", () => {
+    const cur = state && state.current_bookmark;
+    if (cur) post({ cmd: "bmremove", id: cur.id });
+    closePanels();
+  });
+  $("bm-edit-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); $("bm-edit-done").click(); }
+  });
+
+  window.addEventListener("resize", () => { if (state) renderBar(state); });
 
   function renderTabSearch(ts) {
     const box = $("ts-results");
@@ -665,27 +1439,36 @@
     // scrim that catches outside clicks) is not hidden behind the content
     // webview, which sits directly below the chrome. Rust clamps to the client
     // height. See #15.
-    let panelOpen = false;
-    for (const id of ["menu", "panel-settings", "panel-downloads", "panel-closed", "tabsearch"]) {
-      const p = $(id);
-      if (p && !p.classList.contains("hidden")) { panelOpen = true; break; }
-    }
-    if (panelOpen) h = 100000;
+    if (anyPanelOpen()) h = 100000;
     if (h > 0 && Math.abs(h - lastHeight) >= 1) { lastHeight = h; post({ cmd: "height", height: h }); }
   }
   if (window.ResizeObserver) new ResizeObserver(reportHeight).observe($("chrome"));
 
+  function anyPanelOpen() {
+    if ($("bm-menus").childElementCount) return true;
+    return PANELS.some((id) => { const p = $(id); return p && !p.classList.contains("hidden"); });
+  }
   function closePanels() {
-    for (const id of ["menu", "panel-settings", "panel-downloads", "panel-closed", "tabsearch"]) $(id).classList.add("hidden");
+    for (const id of PANELS) $(id).classList.add("hidden");
+    closeFolderMenus(0);
     $("scrim").classList.remove("show");
     menuOpen = false;
+    editingId = null;
     reportHeight();
   }
   function openPanel(id) {
     closePanels();
+    showOverlay(id);
+  }
+  // Show one more overlay above whatever is already open.
+  function showOverlay(id) {
     $(id).classList.remove("hidden");
     $("scrim").classList.add("show");
     reportHeight();
+  }
+  function hideOverlay(id) {
+    $(id).classList.add("hidden");
+    if (!anyPanelOpen()) closePanels(); else reportHeight();
   }
   $("scrim").addEventListener("click", closePanels);
   $("menu-btn").addEventListener("click", (e) => {
@@ -702,20 +1485,77 @@
   $("back").addEventListener("click", () => post({ cmd: "back" }));
   $("forward").addEventListener("click", () => post({ cmd: "forward" }));
   $("reload").addEventListener("click", () => post({ cmd: state && state.loading ? "stop" : "reload" }));
-  $("star").addEventListener("click", () => post({ cmd: "bookmark" }));
+  $("star").addEventListener("click", () => openBookmarkEdit());
 
   const box = $("omnibox");
+
+  // -- bookmark suggestions while typing
+
+  function renderSuggestions(s) {
+    const list = $("omni-suggest");
+    const q = box.value.trim();
+    const o = (s && s.omni) || { query: "", suggestions: [] };
+    const show = document.activeElement === box && q !== "" && q !== omniDismissed &&
+      o.query === q && o.suggestions.length > 0;
+    if (!show) omniSel = -1;
+    const key = show ? JSON.stringify(o.suggestions) + "|" + omniSel + "|" + iconsVersion : "";
+    if (key === lastOmniKey) return;
+    lastOmniKey = key;
+    list.textContent = "";
+    list.classList.toggle("hidden", !show);
+    omniItems = show ? o.suggestions : [];
+    if (omniSel >= omniItems.length) omniSel = -1;
+    omniItems.forEach((g, i) => {
+      const b = document.createElement("button");
+      b.className = "sug" + (i === omniSel ? " sel" : "");
+      b.setAttribute("role", "option");
+      addIcon(b, { url: g.url, icon: g.icon });
+      const t = document.createElement("span");
+      t.className = "t";
+      t.textContent = g.title || g.url;
+      const u = document.createElement("span");
+      u.className = "u";
+      u.textContent = g.url.replace(/^https?:\/\//, "");
+      b.appendChild(t);
+      b.appendChild(u);
+      // mousedown, not click: it fires before the omnibox loses focus.
+      b.addEventListener("mousedown", (e) => { e.preventDefault(); omniGo(g.url); });
+      list.appendChild(b);
+    });
+  }
+  function omniClear() {
+    omniSel = -1;
+    post({ cmd: "suggest", text: "" });
+    renderSuggestions(state);
+  }
+  function omniGo(text) {
+    post({ cmd: "navigate", text });
+    box.blur();
+  }
+
   box.addEventListener("focus", () => box.select());
+  box.addEventListener("input", () => {
+    omniSel = -1;
+    omniDismissed = null;
+    post({ cmd: "suggest", text: box.value.trim() });
+  });
+  box.addEventListener("blur", () => omniClear());
   box.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      const text = box.value.trim();
-      if (text) post({ cmd: "navigate", text });
-      box.blur();
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && omniItems.length) {
+      const n = omniItems.length;
+      omniSel = e.key === "ArrowDown" ? (omniSel + 1 >= n ? -1 : omniSel + 1)
+                                      : (omniSel - 1 < -1 ? n - 1 : omniSel - 1);
+      renderSuggestions(state);
+      e.preventDefault();
+    } else if (e.key === "Enter") {
+      const text = omniSel >= 0 && omniItems[omniSel] ? omniItems[omniSel].url : box.value.trim();
+      if (text) omniGo(text); else box.blur();
       e.preventDefault();
     } else if (e.key === "Escape") {
-      box.value = state ? state.url : "";
-      box.blur();
+      if (omniItems.length) { omniDismissed = box.value.trim(); omniClear(); }
+      else { box.value = state ? state.url : ""; box.blur(); }
       e.preventDefault();
+      e.stopPropagation();
     }
   });
 
@@ -730,7 +1570,7 @@
     zout: () => post({ cmd: "zoom", value: -0.1 }),
     zreset: () => post({ cmd: "zoomreset" }),
     "downloads-folder": () => post({ cmd: "openfolder", which: "downloads" }),
-    "page-bookmarks": () => post({ cmd: "page", which: "bookmarks" }),
+    "page-bookmarks": () => openManager(),
     "page-extensions": () => post({ cmd: "page", which: "extensions" }),
     "page-privacy": () => post({ cmd: "page", which: "privacy" }),
     downloads: () => openPanel("panel-downloads"),
@@ -753,7 +1593,7 @@
       const act = item.dataset.act;
       const fn = menuActions[act];
       if (fn) fn();
-      if (act !== "downloads" && act !== "settings") closePanels();
+      if (!OPENS_PANEL.has(act)) closePanels();
     });
   }
   for (const b of document.querySelectorAll("[data-act]")) {
@@ -823,7 +1663,12 @@
   document.addEventListener("keydown", (e) => {
     const ctrl = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
-    if (e.key === "Escape" && menuOpen) { closePanels(); e.preventDefault(); return; }
+    if (e.key === "Escape" && anyPanelOpen()) {
+      if (!$("bm-dialog").classList.contains("hidden")) hideOverlay("bm-dialog"); else closePanels();
+      e.preventDefault();
+      return;
+    }
+    if (ctrl && k === "o" && e.shiftKey) { openManager(); e.preventDefault(); return; }
     if (ctrl && k === "t" && !e.shiftKey) { post({ cmd: "newtab" }); e.preventDefault(); return; }
     if (ctrl && k === "t" && e.shiftKey) { post({ cmd: "reopen" }); e.preventDefault(); return; }
     if (ctrl && k === "a" && e.shiftKey) { openTabSearch(); e.preventDefault(); return; }
@@ -831,7 +1676,7 @@
     if (ctrl && k === "l") { box.focus(); box.select(); e.preventDefault(); return; }
     if (ctrl && k === "r") { post({ cmd: "reload" }); e.preventDefault(); return; }
     if (ctrl && k === "f") { openFind(); e.preventDefault(); return; }
-    if (ctrl && k === "d") { post({ cmd: "bookmark" }); e.preventDefault(); return; }
+    if (ctrl && k === "d") { openBookmarkEdit(); e.preventDefault(); return; }
     if (ctrl && k === "q") { post({ cmd: "quit" }); e.preventDefault(); return; }
     if (ctrl && (e.key === "+" || e.key === "=")) { post({ cmd: "zoom", value: 0.1 }); e.preventDefault(); return; }
     if (ctrl && e.key === "-") { post({ cmd: "zoom", value: -0.1 }); e.preventDefault(); return; }
@@ -840,7 +1685,12 @@
 
   if (bridge) {
     bridge.addEventListener("message", (e) => {
-      if (e.data && typeof e.data === "object" && e.data.tabs) render(e.data);
+      const d = e.data;
+      if (!d || typeof d !== "object") return;
+      if (d.tabs) render(d);
+      else if (d.favicon) onFavicon(d.favicon);
+      else if (d.action === "bmedit") openBookmarkEdit();
+      else if (d.action === "bmmanager") openManager();
     });
   }
   reportHeight();

@@ -8,9 +8,11 @@ use gtk::{
     Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, EventBox, Image,
     Label, Orientation, ProgressBar, SearchEntry, Separator, Stack, StackTransitionType,
 };
+use rc_core::bookmarks::{self as bm_store, BookmarkNode, Bookmarks};
 use rc_core::privacy::{antifp_js, SessionSeed};
-use serde::{Deserialize, Serialize};
+
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use webkit2gtk::{
@@ -168,17 +170,13 @@ menu separator { background: @rc_line; }
 #progress progress { min-height: 2px; border: none; background: @rc_accent; }
 "#;
 
-#[derive(Serialize, Deserialize, Clone)]
-struct Bookmark {
-    title: String,
-    url: String,
-}
-
 struct Tab {
     id: u64,
     view: WebView,
     tab_box: EventBox,
     label: Label,
+    /// Favicon, or the generic page icon when the page has none.
+    icon: Image,
     title: RefCell<String>,
     uri: RefCell<String>,
     zoom: Cell<f64>,
@@ -227,7 +225,12 @@ struct App {
     dark: Cell<bool>,
     theme: RefCell<String>,
     tabs: RefCell<Vec<Rc<Tab>>>,
-    bookmarks: RefCell<Vec<Bookmark>>,
+    bookmarks: RefCell<Bookmarks>,
+    /// Favicons seen this session, by host, for the bookmarks bar. Memory only.
+    favicons: RefCell<HashMap<String, gtk::gdk_pixbuf::Pixbuf>>,
+    bm_window: RefCell<Option<gtk::Window>>,
+    /// Repopulates the open bookmark manager, if any.
+    bm_refresh: RefCell<Option<Rc<dyn Fn()>>>,
     closed: RefCell<Vec<String>>,
     active: Cell<usize>,
     next_id: Cell<u64>,
@@ -791,6 +794,13 @@ impl App {
         if let Some(dm) = ctx.website_data_manager() {
             dm.set_itp_enabled(true);
         }
+        // WebKit keeps favicons in an on-disk database. A Standard Session
+        // already keeps its data on disk, so it gets tab icons; a Private
+        // Session must not leave a list of visited sites behind, so its tabs
+        // keep the generic icon.
+        if keep_session {
+            ctx.set_favicon_database_directory(None);
+        }
         let dark_now = load_dark();
         let zoom_now = resolve_zoom(&window);
         let css_provider = install_css(&window);
@@ -832,7 +842,10 @@ impl App {
             findbar,
             findentry: findentry.clone(),
             tabs: RefCell::new(Vec::new()),
-            bookmarks: RefCell::new(load_bookmarks()),
+            bookmarks: RefCell::new(Bookmarks::load()),
+            favicons: RefCell::new(HashMap::new()),
+            bm_window: RefCell::new(None),
+            bm_refresh: RefCell::new(None),
             closed: RefCell::new(Vec::new()),
             active: Cell::new(0),
             next_id: Cell::new(1),
@@ -843,11 +856,66 @@ impl App {
         me.apply_theme(&load_theme(), false);
         me.apply_ui_zoom(zoom_now);
         me.refresh_bookmarks_bar();
+        me.setup_omnibox_suggestions();
         me.setup_downloads();
         me.install_extensions();
         me.sync_fp_script();
         me.startup_tabs();
         me
+    }
+
+    /// Bookmark suggestions under the omnibox while typing, ranked by
+    /// `rc_core` exactly as on Windows.
+    fn setup_omnibox_suggestions(&self) {
+        const TITLE: i32 = 0;
+        const URL: i32 = 1;
+        let store = gtk::ListStore::new(&[gtk::glib::Type::STRING, gtk::glib::Type::STRING]);
+        let completion = gtk::EntryCompletion::new();
+        completion.set_model(Some(&store));
+        completion.set_minimum_key_length(1);
+        completion.set_popup_set_width(true);
+        // The store already holds only matches, in rc-core's order.
+        completion.set_match_func(|_, _, _| true);
+        let title = gtk::CellRendererText::new();
+        gtk::prelude::CellLayoutExt::pack_start(&completion, &title, false);
+        gtk::prelude::CellLayoutExt::add_attribute(&completion, &title, "text", TITLE);
+        let url = gtk::CellRendererText::new();
+        url.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        url.set_property("foreground", "#80868b");
+        gtk::prelude::CellLayoutExt::pack_start(&completion, &url, true);
+        gtk::prelude::CellLayoutExt::add_attribute(&completion, &url, "text", URL);
+        {
+            let a = Rc::downgrade(&self.rc());
+            completion.connect_match_selected(move |_, model, it| {
+                let Some(a) = a.upgrade() else {
+                    return gtk::glib::Propagation::Proceed;
+                };
+                let target: String = model.value(it, URL).get().unwrap_or_default();
+                if let Some(t) = a.current_tab() {
+                    a.navigate(&t, &target);
+                }
+                gtk::glib::Propagation::Stop
+            });
+        }
+        {
+            let a = Rc::downgrade(&self.rc());
+            self.entry.connect_changed(move |e| {
+                // Programmatic set_text (navigation, tab switch) must not pop
+                // suggestions up; only typing does.
+                if !e.has_focus() {
+                    return;
+                }
+                let Some(a) = a.upgrade() else { return };
+                store.clear();
+                for s in a.bookmarks.borrow().suggest(&e.text(), 6) {
+                    store.insert_with_values(
+                        None,
+                        &[(TITLE as u32, &s.title), (URL as u32, &s.url)],
+                    );
+                }
+            });
+        }
+        self.entry.set_completion(Some(&completion));
     }
 
     fn rc(&self) -> Rc<App> {
@@ -1030,6 +1098,7 @@ impl App {
                     (true, _, "f") | (true, _, "F") => a.show_find(),
                     (false, _, "Escape") => a.hide_find(),
                     (true, _, "d") | (true, _, "D") => a.toggle_bookmark(),
+                    (true, _, "O") if shift => a.bookmark_manager(),
                     (true, _, "plus") | (true, _, "equal") => a.zoom_by(0.1),
                     (true, _, "minus") => a.zoom_by(-0.1),
                     (true, _, "0") => a.zoom_reset(),
@@ -1179,10 +1248,16 @@ impl App {
         // Two sibling GtkButtons (never nested, never inside another button):
         // the label area activates the tab, the "x" closes it. Both are plain
         // buttons, so mouse clicks AND accessibility actions reach them.
+        let icon = Image::from_icon_name(Some(GENERIC_PAGE_ICON), gtk::IconSize::Menu);
+        icon.set_pixel_size(16);
+        let label_row = GtkBox::new(Orientation::Horizontal, 6);
+        label_row.pack_start(&icon, false, false, 0);
+        label_row.pack_start(&label, true, true, 0);
+
         let label_btn = Button::new();
         label_btn.set_relief(gtk::ReliefStyle::None);
         label_btn.style_context().add_class("tablabel");
-        label_btn.add(&label);
+        label_btn.add(&label_row);
 
         let close_btn = Button::new();
         close_btn.set_relief(gtk::ReliefStyle::None);
@@ -1214,6 +1289,7 @@ impl App {
             view: view.clone(),
             tab_box: tab_widget.clone(),
             label,
+            icon,
             title: RefCell::new(String::new()),
             uri: RefCell::new(String::new()),
             zoom: Cell::new(self.zoom.get()),
@@ -1259,7 +1335,42 @@ impl App {
                 }
             });
         }
-        {}
+        {
+            let a = Rc::downgrade(&self.rc());
+            let tw = Rc::downgrade(&tab);
+            view.connect_favicon_notify(move |v| {
+                let (Some(a), Some(t)) = (a.upgrade(), tw.upgrade()) else {
+                    return;
+                };
+                let Some(surface) = v.favicon() else {
+                    t.icon
+                        .set_from_icon_name(Some(GENERIC_PAGE_ICON), gtk::IconSize::Menu);
+                    return;
+                };
+                let Some(pb) = favicon_pixbuf(&surface, 16) else {
+                    t.icon
+                        .set_from_icon_name(Some(GENERIC_PAGE_ICON), gtk::IconSize::Menu);
+                    return;
+                };
+                t.icon.set_from_pixbuf(Some(&pb));
+                let Some(host) = bm_store::icon_host(&t.uri.borrow()) else {
+                    return;
+                };
+                a.favicons.borrow_mut().insert(host.clone(), pb);
+                // Bookmarks of this site that have no icon yet keep a 32px copy.
+                if a.bookmarks.borrow().wants_icon(&host) {
+                    let icon = favicon_pixbuf(&surface, 32)
+                        .and_then(|p| p.save_to_bufferv("png", &[]).ok())
+                        .map(|png| rc_core::data_url("image/png", &png));
+                    let filled = icon
+                        .map(|i| a.bookmarks.borrow_mut().fill_icon(&host, &i))
+                        .unwrap_or(false);
+                    if filled {
+                        a.bookmarks_changed();
+                    }
+                }
+            });
+        }
         {
             let a = Rc::downgrade(&self.rc());
             let tw = Rc::downgrade(&tab);
@@ -1617,26 +1728,42 @@ impl App {
     }
 
     fn bookmarks_html(&self) -> String {
-        let bm = self.bookmarks.borrow().clone();
-        let mut rows = String::new();
-        for b in &bm {
-            rows.push_str(&format!(
-                "<tr><td><a href=\"{}\">{}</a></td><td class=u>{}</td></tr>",
-                b.url, b.title, b.url
-            ));
+        fn walk(nodes: &[BookmarkNode], out: &mut String) {
+            for n in nodes {
+                match &n.url {
+                    Some(u) => out.push_str(&format!(
+                        "<li><a href=\"{u}\">{t}</a> <span class=u>{u}</span></li>",
+                        u = html_escape(u),
+                        t = html_escape(&n.title)
+                    )),
+                    None => {
+                        out.push_str(&format!(
+                            "<li class=f><details open><summary>{}</summary><ul>",
+                            html_escape(&n.title)
+                        ));
+                        walk(&n.children, out);
+                        out.push_str("</ul></details></li>");
+                    }
+                }
+            }
         }
-        if bm.is_empty() {
-            rows.push_str("<tr><td colspan=2 class=empty>No bookmarks yet — hit the star in the toolbar.</td></tr>");
+        let mut rows = String::new();
+        walk(self.bookmarks.borrow().items(), &mut rows);
+        if rows.is_empty() {
+            rows.push_str("<li class=empty>No bookmarks yet — hit the star in the toolbar.</li>");
         }
         format!(
             "<!doctype html><html><head><meta charset='utf-8'><title>Bookmarks</title><style>\
              body{{font-family:system-ui,sans-serif;margin:40px;max-width:880px;background:#fff;color:#202124}}\
-             h1{{font-weight:400;font-size:24px;margin:0 0 20px}}table{{border-collapse:collapse;width:100%;font-size:14px}}\
-             td,th{{text-align:left;padding:10px 8px;border-bottom:1px solid #e8eaed}}\
+             h1{{font-weight:400;font-size:24px;margin:0 0 6px}}p.sub{{color:#5f6368;font-size:13px;margin:0 0 20px}}\
+             ul{{list-style:none;padding-left:20px;margin:0}}body>ul{{padding-left:0}}\
+             li{{padding:6px 0;font-size:14px;border-bottom:1px solid #f1f3f4}}li.f{{border:0}}\
+             summary{{cursor:pointer;font-weight:600;padding:4px 0}}\
              a{{color:#1a73e8;text-decoration:none}}a:hover{{text-decoration:underline}}\
-             .u{{color:#5f6368;font-size:12px;font-family:monospace}}.empty{{color:#80868b}}\
+             .u{{color:#5f6368;font-size:12px;font-family:monospace;margin-left:8px}}.empty{{color:#80868b}}\
              </style></head><body><h1>Bookmarks</h1>\
-             <table><tr><th>Name</th><th>URL</th></tr>{}</table></body></html>",
+             <p class=sub>Reorder and file them in folders from the menu: Bookmark manager (Ctrl+Shift+O).</p>\
+             <ul>{}</ul></body></html>",
             rows
         )
     }
@@ -1681,40 +1808,10 @@ impl App {
         dlg.connect_response(move |d, resp| {
             if resp == gtk::ResponseType::Accept {
                 if let Some(path) = d.filename() {
-                    match rc_core::features::parse_bookmarks_file(&path) {
+                    match bm_store::parse_file(&path) {
                         Ok(items) => {
-                            // The GTK shell has its own Bookmark type; convert,
-                            // merge with the shared code, convert back.
-                            let mut merged: Vec<rc_core::store::Bookmark> = a
-                                .bookmarks
-                                .borrow()
-                                .iter()
-                                .map(|b| rc_core::store::Bookmark {
-                                    title: b.title.clone(),
-                                    url: b.url.clone(),
-                                })
-                                .collect();
-                            let (added, skipped) =
-                                rc_core::features::merge_bookmarks(&mut merged, items);
-                            {
-                                let mut bm = a.bookmarks.borrow_mut();
-                                bm.clear();
-                                for b in merged {
-                                    bm.push(Bookmark {
-                                        title: b.title,
-                                        url: b.url,
-                                    });
-                                }
-                                let _ = rc_core::store::save_bookmarks(
-                                    &bm.iter()
-                                        .map(|b| rc_core::store::Bookmark {
-                                            title: b.title.clone(),
-                                            url: b.url.clone(),
-                                        })
-                                        .collect::<Vec<_>>(),
-                                );
-                            }
-                            a.refresh_bookmarks_bar();
+                            let (added, skipped) = a.bookmarks.borrow_mut().merge(items);
+                            a.bookmarks_changed();
                             a.info(&format!(
                                 "Imported {added} bookmark(s), skipped {skipped} duplicate(s)."
                             ));
@@ -1730,16 +1827,7 @@ impl App {
 
     fn export_bookmarks(&self) {
         let dest = rc_core::downloads_dir().join("rustchrome-bookmarks.html");
-        let bookmarks: Vec<rc_core::store::Bookmark> = self
-            .bookmarks
-            .borrow()
-            .iter()
-            .map(|b| rc_core::store::Bookmark {
-                title: b.title.clone(),
-                url: b.url.clone(),
-            })
-            .collect();
-        let html = rc_core::features::export_netscape(&bookmarks);
+        let html = bm_store::export_netscape(&self.bookmarks.borrow());
         match std::fs::write(&dest, html) {
             Ok(()) => self.info(&format!("Exported bookmarks to {}", dest.display())),
             Err(e) => self.info(&format!("Export failed: {e}")),
@@ -2071,7 +2159,7 @@ impl App {
     fn sync_star(&self) {
         if let Some(t) = self.current_tab() {
             let url = t.uri.borrow().clone();
-            let marked = !url.is_empty() && self.bookmarks.borrow().iter().any(|b| b.url == url);
+            let marked = self.bookmarks.borrow().contains_url(&url);
             set_icon(
                 &self.star,
                 if marked {
@@ -2094,60 +2182,393 @@ impl App {
         if url.is_empty() {
             return;
         }
-        let title = {
-            let ti = t.title.borrow().clone();
-            if ti.is_empty() {
-                url.clone()
-            } else {
-                ti
-            }
-        };
-        {
-            let mut bm = self.bookmarks.borrow_mut();
-            if let Some(pos) = bm.iter().position(|b| b.url == url) {
-                bm.remove(pos);
-            } else {
-                bm.push(Bookmark { title, url });
-            }
+        let title = t.title.borrow().clone();
+        self.bookmarks.borrow_mut().toggle(&title, &url);
+        self.bookmarks_changed();
+    }
+
+    /// Persist the tree and redraw everything that shows it.
+    fn bookmarks_changed(&self) {
+        if let Err(e) = self.bookmarks.borrow().save() {
+            eprintln!("rustchrome: could not save bookmarks: {e}");
         }
-        save_bookmarks(&self.bookmarks.borrow());
         self.refresh_bookmarks_bar();
         if let Some(t) = self.current_tab() {
-            if t.uri.borrow().as_str() == BOOKMARKS_PAGE {
+            if self.entry.text().as_str() == BOOKMARKS_PAGE {
                 t.view.load_html(&self.bookmarks_html(), None);
             }
         }
         self.sync_star();
     }
 
-    fn refresh_bookmarks_bar(&self) {
-        for child in self.bookmarksbar.children() {
-            self.bookmarksbar.remove(&child);
+    fn bookmark_icon(&self, node: &BookmarkNode) -> Image {
+        let px = ((14.0 * self.ui_zoom.get().max(1.0)).round() as i32).clamp(10, 40);
+        let stored = node.icon.as_deref().and_then(icon_pixbuf);
+        let favicon = stored
+            .or_else(|| {
+                node.url
+                    .as_deref()
+                    .and_then(bm_store::icon_host)
+                    .and_then(|h| self.favicons.borrow().get(&h).cloned())
+            })
+            .and_then(|pb| pb.scale_simple(px, px, gtk::gdk_pixbuf::InterpType::Bilinear));
+        let icon = match favicon {
+            Some(pb) => Image::from_pixbuf(Some(&pb)),
+            None => Image::from_icon_name(
+                Some(if node.is_folder() {
+                    "folder-symbolic"
+                } else {
+                    GENERIC_PAGE_ICON
+                }),
+                gtk::IconSize::Menu,
+            ),
+        };
+        icon.set_pixel_size(px);
+        icon
+    }
+
+    fn bookmark_row(&self, node: &BookmarkNode) -> GtkBox {
+        let row = GtkBox::new(Orientation::Horizontal, 6);
+        row.pack_start(&self.bookmark_icon(node), false, false, 0);
+        let label = Label::new(Some(&node.title));
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_max_width_chars(28);
+        row.pack_start(&label, false, false, 0);
+        row
+    }
+
+    /// A folder's contents as a cascading menu.
+    fn bookmark_menu(&self, nodes: &[BookmarkNode]) -> gtk::Menu {
+        let menu = gtk::Menu::new();
+        if nodes.is_empty() {
+            let empty = gtk::MenuItem::with_label("(empty)");
+            empty.set_sensitive(false);
+            menu.append(&empty);
         }
-        let items: Vec<Bookmark> = self.bookmarks.borrow().clone();
-        for b in items.iter().take(14) {
-            let btn = Button::new();
+        for n in nodes {
+            let item = gtk::MenuItem::new();
+            item.add(&self.bookmark_row(n));
+            if n.is_folder() {
+                item.set_submenu(Some(&self.bookmark_menu(&n.children)));
+            } else if let Some(url) = n.url.clone() {
+                item.set_tooltip_text(Some(&url));
+                let a = self.rc();
+                item.connect_activate(move |_| {
+                    if let Some(t) = a.current_tab() {
+                        a.navigate(&t, &url);
+                    }
+                });
+            }
+            menu.append(&item);
+        }
+        menu.show_all();
+        menu
+    }
+
+    fn bar_item(&self, node: &BookmarkNode) -> gtk::Widget {
+        if node.is_folder() {
+            let btn = gtk::MenuButton::new();
             btn.set_relief(gtk::ReliefStyle::None);
-            btn.set_tooltip_text(Some(&b.url));
-            let row = GtkBox::new(Orientation::Horizontal, 6);
-            let icon = Image::from_icon_name(Some("folder-symbolic"), gtk::IconSize::Menu);
-            icon.set_pixel_size(
-                ((14.0 * self.ui_zoom.get().max(1.0)).round() as i32).clamp(10, 40),
-            );
-            row.pack_start(&icon, false, false, 0);
-            row.pack_start(&Label::new(Some(&b.title)), false, false, 0);
-            btn.add(&row);
+            btn.set_tooltip_text(Some(&node.title));
+            btn.add(&self.bookmark_row(node));
+            btn.set_popup(Some(&self.bookmark_menu(&node.children)));
+            return btn.upcast();
+        }
+        let url = node.url.clone().unwrap_or_default();
+        let btn = Button::new();
+        btn.set_relief(gtk::ReliefStyle::None);
+        btn.set_tooltip_text(Some(&url));
+        btn.add(&self.bookmark_row(node));
+        {
             let a = self.rc();
-            let url = b.url.clone();
+            let url = url.clone();
             btn.connect_clicked(move |_| {
                 if let Some(t) = a.current_tab() {
                     a.navigate(&t, &url);
                 }
             });
-            self.bookmarksbar.pack_start(&btn, false, false, 0);
-            btn.show_all();
+        }
+        {
+            // Middle click opens in a new tab, as in every browser.
+            let a = self.rc();
+            btn.connect_button_release_event(move |_, ev| {
+                if ev.button() == 2 {
+                    a.new_tab(&url);
+                    return gtk::glib::Propagation::Stop;
+                }
+                gtk::glib::Propagation::Proceed
+            });
+        }
+        btn.upcast()
+    }
+
+    /// Bookmark manager: a tree you can drag rows around in (into folders
+    /// too), rename in place, and add folders to or delete from. GtkTreeStore
+    /// does the drag and drop; after each drop the tree is read back into the
+    /// shared model, which also repairs a drop that put a bookmark "inside"
+    /// another bookmark by placing it right after it.
+    fn bookmark_manager(&self) {
+        if let Some(w) = self.bm_window.borrow().as_ref() {
+            w.present();
+            return;
+        }
+        const ID: u32 = 0;
+        const TITLE: u32 = 1;
+        const URL: u32 = 2;
+        const ICON: u32 = 3;
+        const IS_LINK: u32 = 4;
+
+        let win = gtk::Window::new(gtk::WindowType::Toplevel);
+        win.set_title("Bookmark manager");
+        win.set_transient_for(Some(&self.window));
+        win.set_default_size(720, 520);
+
+        let store = gtk::TreeStore::new(&[
+            gtk::glib::Type::U64,
+            gtk::glib::Type::STRING,
+            gtk::glib::Type::STRING,
+            gtk::glib::Type::STRING,
+            gtk::glib::Type::BOOL,
+        ]);
+        let view = gtk::TreeView::with_model(&store);
+        view.set_reorderable(true);
+        view.set_enable_search(true);
+        view.set_search_column(TITLE as i32);
+
+        let name_col = gtk::TreeViewColumn::new();
+        name_col.set_title("Name");
+        name_col.set_expand(true);
+        name_col.set_resizable(true);
+        let pix = gtk::CellRendererPixbuf::new();
+        gtk::prelude::TreeViewColumnExt::pack_start(&name_col, &pix, false);
+        gtk::prelude::TreeViewColumnExt::add_attribute(&name_col, &pix, "icon-name", ICON as i32);
+        let name = gtk::CellRendererText::new();
+        name.set_editable(true);
+        gtk::prelude::TreeViewColumnExt::pack_start(&name_col, &name, true);
+        gtk::prelude::TreeViewColumnExt::add_attribute(&name_col, &name, "text", TITLE as i32);
+        view.append_column(&name_col);
+
+        let url_col = gtk::TreeViewColumn::new();
+        url_col.set_title("Address");
+        url_col.set_expand(true);
+        url_col.set_resizable(true);
+        let url = gtk::CellRendererText::new();
+        url.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        gtk::prelude::TreeViewColumnExt::pack_start(&url_col, &url, true);
+        gtk::prelude::TreeViewColumnExt::add_attribute(&url_col, &url, "text", URL as i32);
+        gtk::prelude::TreeViewColumnExt::add_attribute(&url_col, &url, "editable", IS_LINK as i32);
+        view.append_column(&url_col);
+
+        // Rebuilding the store emits row-deleted too; never treat that as a drop.
+        let populating = Rc::new(Cell::new(false));
+        let populate: Rc<dyn Fn()> = {
+            let store = store.clone();
+            let view = view.clone();
+            let populating = populating.clone();
+            let a = Rc::downgrade(&self.rc());
+            Rc::new(move || {
+                let Some(a) = a.upgrade() else { return };
+                fn fill(
+                    store: &gtk::TreeStore,
+                    parent: Option<&gtk::TreeIter>,
+                    nodes: &[BookmarkNode],
+                ) {
+                    for n in nodes {
+                        let link = !n.is_folder();
+                        let it = store.insert_with_values(
+                            parent,
+                            None,
+                            &[
+                                (ID, &n.id),
+                                (TITLE, &n.title),
+                                (URL, &n.url.clone().unwrap_or_default()),
+                                (
+                                    ICON,
+                                    &if link {
+                                        GENERIC_PAGE_ICON
+                                    } else {
+                                        "folder-symbolic"
+                                    },
+                                ),
+                                (IS_LINK, &link),
+                            ],
+                        );
+                        fill(store, Some(&it), &n.children);
+                    }
+                }
+                populating.set(true);
+                store.clear();
+                let items = a.bookmarks.borrow().items().to_vec();
+                fill(&store, None, &items);
+                view.expand_all();
+                populating.set(false);
+            })
+        };
+        populate();
+
+        {
+            let a = self.rc();
+            let store = store.clone();
+            name.connect_edited(move |_, path, text| {
+                let Some(it) = store.iter(&path) else { return };
+                let Ok(id) = store.value(&it, ID as i32).get::<u64>() else {
+                    return;
+                };
+                if a.bookmarks.borrow_mut().rename(id, text) {
+                    a.bookmarks_changed();
+                }
+            });
+        }
+        {
+            let a = self.rc();
+            let store = store.clone();
+            url.connect_edited(move |_, path, text| {
+                let Some(it) = store.iter(&path) else { return };
+                let Ok(id) = store.value(&it, ID as i32).get::<u64>() else {
+                    return;
+                };
+                // Same rules as the omnibox, so no javascript: can be stored.
+                let target = normalize(text);
+                if !target.is_empty() && a.bookmarks.borrow_mut().set_url(id, &target) {
+                    a.bookmarks_changed();
+                }
+            });
+        }
+        {
+            // A drag-and-drop move ends with the source row being deleted.
+            let a = Rc::downgrade(&self.rc());
+            let populating = populating.clone();
+            store.connect_row_deleted(move |store, _| {
+                if populating.get() {
+                    return;
+                }
+                let Some(a) = a.upgrade() else { return };
+                fn read(
+                    store: &gtk::TreeStore,
+                    parent: Option<&gtk::TreeIter>,
+                ) -> Vec<BookmarkNode> {
+                    let mut out = Vec::new();
+                    let Some(it) = store.iter_children(parent) else {
+                        return out;
+                    };
+                    loop {
+                        let title: String =
+                            store.value(&it, TITLE as i32).get().unwrap_or_default();
+                        let url: String = store.value(&it, URL as i32).get().unwrap_or_default();
+                        let link: bool = store.value(&it, IS_LINK as i32).get().unwrap_or(false);
+                        let children = read(store, Some(&it));
+                        let mut node = if link {
+                            BookmarkNode::link(&title, &url)
+                        } else {
+                            BookmarkNode::folder(&title, Vec::new())
+                        };
+                        node.children = children;
+                        out.push(node);
+                        if !store.iter_next(&it) {
+                            break;
+                        }
+                    }
+                    out
+                }
+                *a.bookmarks.borrow_mut() = Bookmarks::new(read(store, None));
+                // Not from inside the store's own signal: ids changed, so the
+                // rows are rebuilt once GTK has finished the drop.
+                let a2 = a.clone();
+                gtk::glib::idle_add_local_once(move || a2.bookmarks_changed());
+            });
+        }
+
+        let new_folder = Button::with_label("New folder");
+        {
+            let a = self.rc();
+            new_folder.connect_clicked(move |_| {
+                a.bookmarks.borrow_mut().add_folder(None, "New folder");
+                a.bookmarks_changed();
+            });
+        }
+        let delete = Button::with_label("Delete");
+        {
+            let a = self.rc();
+            let view = view.clone();
+            delete.connect_clicked(move |_| {
+                let Some((model, it)) = view.selection().selected() else {
+                    return;
+                };
+                let Ok(id) = model.value(&it, ID as i32).get::<u64>() else {
+                    return;
+                };
+                a.bookmarks.borrow_mut().remove(id);
+                a.bookmarks_changed();
+            });
+        }
+        let hint = Label::new(Some(
+            "Drag rows to reorder them or to drop them into a folder. Click a selected name or address to edit it.",
+        ));
+        hint.set_line_wrap(true);
+        hint.set_xalign(0.0);
+
+        let buttons = GtkBox::new(Orientation::Horizontal, 8);
+        buttons.pack_start(&new_folder, false, false, 0);
+        buttons.pack_start(&delete, false, false, 0);
+
+        let scroller = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+        scroller.set_vexpand(true);
+        scroller.add(&view);
+
+        let body = GtkBox::new(Orientation::Vertical, 8);
+        body.set_border_width(12);
+        body.pack_start(&hint, false, false, 0);
+        body.pack_start(&scroller, true, true, 0);
+        body.pack_start(&buttons, false, false, 0);
+        win.add(&body);
+
+        {
+            // Refresh later, never from inside a store signal handler.
+            let populate = populate.clone();
+            *self.bm_refresh.borrow_mut() = Some(Rc::new(move || {
+                let populate = populate.clone();
+                gtk::glib::idle_add_local_once(move || populate());
+            }));
+        }
+        {
+            let a = Rc::downgrade(&self.rc());
+            win.connect_destroy(move |_| {
+                if let Some(a) = a.upgrade() {
+                    *a.bm_window.borrow_mut() = None;
+                    *a.bm_refresh.borrow_mut() = None;
+                }
+            });
+        }
+        *self.bm_window.borrow_mut() = Some(win.clone());
+        win.show_all();
+    }
+
+    fn refresh_bookmarks_bar(&self) {
+        for child in self.bookmarksbar.children() {
+            self.bookmarksbar.remove(&child);
+        }
+        let items: Vec<BookmarkNode> = self.bookmarks.borrow().items().to_vec();
+        const SHOWN: usize = 14;
+        for n in items.iter().take(SHOWN) {
+            let w = self.bar_item(n);
+            self.bookmarksbar.pack_start(&w, false, false, 0);
+            w.show_all();
+        }
+        if items.len() > SHOWN {
+            let more = gtk::MenuButton::new();
+            more.set_relief(gtk::ReliefStyle::None);
+            more.set_label("»");
+            more.set_tooltip_text(Some("More bookmarks"));
+            more.set_popup(Some(&self.bookmark_menu(&items[SHOWN..])));
+            self.bookmarksbar.pack_end(&more, false, false, 0);
+            more.show_all();
         }
         self.bookmarksbar.set_visible(!items.is_empty());
+        // Keep an open manager in step (e.g. after the star was used).
+        let refresh = self.bm_refresh.borrow().clone();
+        if let Some(f) = refresh {
+            f();
+        }
     }
 
     fn close_tab(&self, tab: &Rc<Tab>) {
@@ -2425,6 +2846,11 @@ impl App {
                 }
             });
         }
+        let mi_bm_mgr = add("Bookmark manager…  (Ctrl+Shift+O)");
+        {
+            let a = self.rc();
+            mi_bm_mgr.connect_activate(move |_| a.bookmark_manager());
+        }
         let mi_import = add("Import bookmarks…");
         {
             let a = self.rc();
@@ -2633,17 +3059,30 @@ fn ext_files() -> Vec<PathBuf> {
     v
 }
 
-fn load_bookmarks() -> Vec<Bookmark> {
-    std::fs::read_to_string(data_dir().join("bookmarks.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<Bookmark>>(&s).ok())
-        .unwrap_or_default()
+/// Icon for a page without a favicon (and for every tab in a Private Session).
+const GENERIC_PAGE_ICON: &str = "text-html-symbolic";
+
+/// WebKit hands favicons over as cairo surfaces; tabs want a small pixbuf.
+fn favicon_pixbuf(surface: &gtk::cairo::Surface, size: i32) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    let img = gtk::cairo::ImageSurface::try_from(surface.clone()).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let pb = gtk::gdk::pixbuf_get_from_surface(&img, 0, 0, w, h)?;
+    pb.scale_simple(size, size, gtk::gdk_pixbuf::InterpType::Bilinear)
 }
 
-fn save_bookmarks(bm: &[Bookmark]) {
-    if let Ok(s) = serde_json::to_string(bm) {
-        let _ = std::fs::write(data_dir().join("bookmarks.json"), s);
+/// A bookmark's stored icon (a validated image `data:` URL) as a pixbuf.
+fn icon_pixbuf(src: &str) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    if !bm_store::valid_icon(src) {
+        return None;
     }
+    let bytes = rc_core::data_url_bytes(src)?;
+    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    loader.write(&bytes).ok()?;
+    loader.close().ok()?;
+    loader.pixbuf()
 }
 
 fn main() {
