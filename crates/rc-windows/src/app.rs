@@ -357,8 +357,12 @@ impl App {
             loading: false,
             is_new_tab: false,
         });
-        if activate || self.tabs.len() == 1 {
+        let becomes_active = activate || self.tabs.len() == 1;
+        if becomes_active {
             self.active = self.tabs.len() - 1;
+            // The new tab has no controller yet; hide the old one now, or it
+            // stays painted above the new tab once that one appears.
+            self.show_only_active();
         }
 
         let env = self.env.clone();
@@ -372,6 +376,36 @@ impl App {
         }
         self.relayout();
         self.push_state();
+        if becomes_active && self.tabs[self.active].wants.as_deref() == Some("") {
+            // Like Chrome: a fresh tab is ready to type into.
+            self.focus_omnibox();
+        }
+    }
+
+    /// Exactly one content webview is visible: the active tab's.
+    fn show_only_active(&self) {
+        for (i, t) in self.tabs.iter().enumerate() {
+            if let Some(c) = &t.controller {
+                unsafe {
+                    let _ = c.SetIsVisible(i == self.active);
+                }
+            }
+        }
+    }
+
+    /// Keyboard focus follows the active tab: the omnibox on a new-tab page,
+    /// the page itself otherwise.
+    fn focus_active(&mut self) {
+        let Some(t) = self.tabs.get(self.active) else {
+            return;
+        };
+        if t.is_new_tab || t.wants.as_deref() == Some("") {
+            self.focus_omnibox();
+        } else if let Some(c) = t.controller.clone() {
+            unsafe {
+                let _ = c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        }
     }
 
     fn on_controller(&mut self, id: u64, res: Result<webview::Created, String>) {
@@ -429,6 +463,10 @@ impl App {
                 }
                 self.relayout();
                 self.push_state();
+                if is_active {
+                    self.show_only_active();
+                    self.focus_active();
+                }
             }
         }
     }
@@ -1059,13 +1097,7 @@ impl App {
             return;
         };
         self.active = idx;
-        for (i, t) in self.tabs.iter().enumerate() {
-            if let Some(c) = &t.controller {
-                unsafe {
-                    let _ = c.SetIsVisible(i == idx);
-                }
-            }
-        }
+        self.show_only_active();
         if let Some(z) = self.tabs.get(idx).map(|t| t.zoom) {
             if let Some(c) = self.tabs[idx].controller.clone() {
                 unsafe {
@@ -1075,6 +1107,7 @@ impl App {
         }
         self.relayout();
         self.push_state();
+        self.focus_active();
     }
 
     fn close_tab(&mut self, id: u64) {
